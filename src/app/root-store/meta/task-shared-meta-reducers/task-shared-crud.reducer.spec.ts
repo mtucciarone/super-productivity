@@ -25,7 +25,13 @@ import {
   expectTaskEntityExists,
   expectTaskEntityNotExists,
   expectTaskUpdate,
+  expectTaskUpdates,
 } from './test-utils';
+import {
+  getWontDoChanges,
+  isCompletedTask,
+  isWontDoTask,
+} from '../../../features/tasks/util/is-wont-do-task';
 
 describe('taskSharedCrudMetaReducer', () => {
   let mockReducer: jasmine.Spy;
@@ -36,6 +42,130 @@ describe('taskSharedCrudMetaReducer', () => {
     mockReducer = jasmine.createSpy('reducer').and.callFake((state, action) => state);
     metaReducer = taskSharedCrudMetaReducer(mockReducer);
     baseState = createBaseState();
+  });
+
+  describe('addTask action for a repeat instance (#10812)', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const todayStr = getDbDateStr();
+    const yesterday = new Date(Date.now() - DAY_MS);
+    const yesterdayStr = getDbDateStr(yesterday);
+
+    const createAddInstanceAction = (taskOverrides: Partial<Task> = {}) =>
+      TaskSharedActions.addTask({
+        task: createMockTask({
+          id: 'rpt_today',
+          repeatCfgId: 'cfg1',
+          dueDay: todayStr,
+          created: Date.now(),
+          ...taskOverrides,
+        }),
+        workContextId: 'project1',
+        workContextType: WorkContextType.PROJECT,
+        isAddToBottom: false,
+        isAddToBacklog: false,
+      });
+
+    it('takes the place of the previous instance in the project and tag lists', () => {
+      const state = createStateWithExistingTasks(
+        ['a', 'rpt_yesterday', 'b'],
+        [],
+        ['c', 'rpt_yesterday'],
+      );
+      state[TASK_FEATURE_NAME].entities.rpt_yesterday = {
+        ...(state[TASK_FEATURE_NAME].entities.rpt_yesterday as Task),
+        repeatCfgId: 'cfg1',
+        dueDay: yesterdayStr,
+        created: yesterday.getTime(),
+        isDone: true,
+      };
+      const action = createAddInstanceAction();
+
+      metaReducer(state, action);
+
+      expectStateUpdate(
+        {
+          ...expectProjectUpdate('project1', {
+            taskIds: ['a', 'rpt_today', 'rpt_yesterday', 'b'],
+          }),
+          ...expectTagUpdate('tag1', { taskIds: ['c', 'rpt_today', 'rpt_yesterday'] }),
+        },
+        action,
+        mockReducer,
+        state,
+      );
+    });
+
+    it('follows the most recently created instance when several are left', () => {
+      const state = createStateWithExistingTasks(['rpt_old', 'a', 'rpt_yesterday', 'b']);
+      for (const [id, created] of [
+        ['rpt_old', yesterday.getTime() - DAY_MS],
+        ['rpt_yesterday', yesterday.getTime()],
+      ] as const) {
+        state[TASK_FEATURE_NAME].entities[id] = {
+          ...(state[TASK_FEATURE_NAME].entities[id] as Task),
+          repeatCfgId: 'cfg1',
+          created,
+        };
+      }
+      const action = createAddInstanceAction();
+
+      metaReducer(state, action);
+
+      expectStateUpdate(
+        expectProjectUpdate('project1', {
+          taskIds: ['rpt_old', 'a', 'rpt_today', 'rpt_yesterday', 'b'],
+        }),
+        action,
+        mockReducer,
+        state,
+      );
+    });
+
+    it('goes to the top as before when the previous instance is already archived', () => {
+      // The archived instance is no longer in task state or any list
+      const state = createStateWithExistingTasks(['a', 'b'], [], ['c'], ['d', 'e']);
+      const action = createAddInstanceAction();
+
+      metaReducer(state, action);
+
+      expectStateUpdate(
+        {
+          ...expectProjectUpdate('project1', { taskIds: ['rpt_today', 'a', 'b'] }),
+          ...expectTagUpdates({
+            tag1: { taskIds: ['rpt_today', 'c'] },
+            TODAY: { taskIds: ['rpt_today', 'd', 'e'] },
+          }),
+        },
+        action,
+        mockReducer,
+        state,
+      );
+    });
+
+    it('goes to the top when the previous instance sits in the backlog, not the task list', () => {
+      const state = createStateWithExistingTasks(['a', 'rpt_yesterday'], ['b']);
+      state[TASK_FEATURE_NAME].entities.b = {
+        ...(state[TASK_FEATURE_NAME].entities.b as Task),
+        repeatCfgId: 'cfg1',
+        created: yesterday.getTime(),
+      };
+      state[TASK_FEATURE_NAME].entities.rpt_yesterday = {
+        ...(state[TASK_FEATURE_NAME].entities.rpt_yesterday as Task),
+        repeatCfgId: 'cfg1',
+        created: yesterday.getTime() - DAY_MS,
+      };
+      const action = createAddInstanceAction();
+
+      metaReducer(state, action);
+
+      // anchor 'b' is only in backlogTaskIds, so the main list falls back to the top
+      expectStateUpdate(
+        expectProjectUpdate('project1', { taskIds: ['rpt_today', 'a', 'rpt_yesterday'] }),
+        action,
+        mockReducer,
+        state,
+      );
+    });
   });
 
   describe('addTask action', () => {
@@ -164,6 +294,70 @@ describe('taskSharedCrudMetaReducer', () => {
         mockReducer,
         baseState,
       );
+    });
+
+    // #11263: REST clients often POST both dueDay and dueWithTime. dueWithTime
+    // wins; the task must not also land in planner.days (that caused a second,
+    // untimed block packed into free space next to the timed one).
+    it('should not add a timed task to planner days when dueDay is also set (#11263)', () => {
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const tomorrowStr = getDbDateStr(tomorrow);
+      const dueWithTime = new Date(tomorrow).setHours(16, 0, 0, 0);
+
+      const action = createAddTaskAction({
+        dueDay: tomorrowStr,
+        dueWithTime: dueWithTime,
+      });
+
+      const result = metaReducer(baseState, action);
+      const stored = result[TASK_FEATURE_NAME].entities['task1'] as Task;
+      expect(stored.dueWithTime).toBe(dueWithTime);
+      expect(stored.dueDay).toBeUndefined();
+      expect(result.planner.days[tomorrowStr] ?? []).not.toContain('task1');
+    });
+
+    it('should honour startOfNextDayDiffMs for a timed task after midnight (#11263)', () => {
+      const stateWithOffset = {
+        ...baseState,
+        [appStateFeatureKey]: {
+          ...baseState[appStateFeatureKey],
+          todayStr: '2024-06-15',
+          startOfNextDayDiffMs: 4 * 60 * 60 * 1000,
+        },
+      };
+      // 02:00 on the next calendar day still belongs to the logical day 2024-06-15
+      const dueWithTime = new Date(2024, 5, 16, 2, 0, 0, 0).getTime();
+
+      const result = metaReducer(
+        stateWithOffset,
+        createAddTaskAction({ dueWithTime, dueDay: undefined }),
+      );
+
+      expect(result[TAG_FEATURE_NAME].entities['TODAY']!.taskIds).toContain('task1');
+    });
+
+    it('should not add to Today or planner days when dueDay is today but dueWithTime is tomorrow (#11263)', () => {
+      const stateToday = {
+        ...baseState,
+        [appStateFeatureKey]: {
+          ...baseState[appStateFeatureKey],
+          todayStr: '2024-06-15',
+          startOfNextDayDiffMs: 0,
+        },
+      };
+      const dueWithTime = new Date(2024, 5, 16, 16, 0, 0, 0).getTime();
+
+      const result = metaReducer(
+        stateToday,
+        createAddTaskAction({ dueDay: '2024-06-15', dueWithTime }),
+      );
+
+      expect(result[TAG_FEATURE_NAME].entities['TODAY']!.taskIds).not.toContain('task1');
+      expect(result.planner.days['2024-06-15'] ?? []).not.toContain('task1');
+      expect(
+        (result[TASK_FEATURE_NAME].entities['task1'] as Task).dueDay,
+      ).toBeUndefined();
     });
 
     it('should not add task to planner days when due today (should go to TODAY tag instead)', () => {
@@ -403,6 +597,71 @@ describe('taskSharedCrudMetaReducer', () => {
           tag1: { taskIds: ['task1'] },
           TODAY: { taskIds: ['task1'] },
         }),
+        action,
+        mockReducer,
+        testState,
+      );
+    });
+
+    it('should keep own tags instead of inheriting the parent tags (#9651)', () => {
+      const { action, testState: baseTestState } = createConvertAction({
+        tagIds: ['tag2'],
+      });
+      const testState = {
+        ...baseTestState,
+        [TASK_FEATURE_NAME]: {
+          ...baseTestState[TASK_FEATURE_NAME],
+          entities: {
+            ...baseTestState[TASK_FEATURE_NAME].entities,
+            task1: action.task,
+          },
+          ids: [...baseTestState[TASK_FEATURE_NAME].ids, 'task1'],
+        },
+        [TAG_FEATURE_NAME]: {
+          ...baseTestState[TAG_FEATURE_NAME],
+          ids: [...(baseTestState[TAG_FEATURE_NAME].ids as string[]), 'tag2'],
+          entities: {
+            ...baseTestState[TAG_FEATURE_NAME].entities,
+            tag2: createMockTag({ id: 'tag2', taskIds: ['task1'] }),
+          },
+        },
+      };
+
+      metaReducer(testState, action);
+      expectStateUpdate(
+        {
+          ...expectTaskUpdate('task1', { parentId: undefined, tagIds: ['tag2'] }),
+          ...expectTagUpdates({
+            tag1: { taskIds: [] },
+            tag2: { taskIds: ['task1'] },
+          }),
+        },
+        action,
+        mockReducer,
+        testState,
+      );
+    });
+
+    it('should inherit the parent tags when the task has no own tags', () => {
+      const { action, testState: baseTestState } = createConvertAction({ tagIds: [] });
+      const testState = {
+        ...baseTestState,
+        [TASK_FEATURE_NAME]: {
+          ...baseTestState[TASK_FEATURE_NAME],
+          entities: {
+            ...baseTestState[TASK_FEATURE_NAME].entities,
+            task1: action.task,
+          },
+          ids: [...baseTestState[TASK_FEATURE_NAME].ids, 'task1'],
+        },
+      };
+
+      metaReducer(testState, action);
+      expectStateUpdate(
+        {
+          ...expectTaskUpdate('task1', { parentId: undefined, tagIds: ['tag1'] }),
+          ...expectTagUpdate('tag1', { taskIds: ['task1'] }),
+        },
         action,
         mockReducer,
         testState,
@@ -774,27 +1033,27 @@ describe('taskSharedCrudMetaReducer', () => {
         afterTaskId,
       });
 
-    it('should move a main task under the target parent', () => {
+    it('should move a main task under the target parent and keep its own tags', () => {
       const testState = createConvertToSubTaskState();
       const action = createConvertToSubTaskAction();
 
       metaReducer(testState, action);
       expectStateUpdate(
-        {
-          ...expectTaskUpdate('task1', {
+        expectTaskUpdates({
+          task1: {
             parentId: 'parent-task',
             projectId: 'project1',
-            tagIds: [],
-          }),
-          ...expectTaskUpdate('parent-task', { subTaskIds: ['task1'] }),
-        },
+            tagIds: ['tag1'],
+          },
+          'parent-task': { subTaskIds: ['task1'] },
+        }),
         action,
         mockReducer,
         testState,
       );
     });
 
-    it('should remove converted task from project and tag top-level lists', () => {
+    it('should remove converted task from project lists and TODAY ordering but keep own tag membership', () => {
       const testState = createConvertToSubTaskState();
       const action = createConvertToSubTaskAction();
 
@@ -806,8 +1065,44 @@ describe('taskSharedCrudMetaReducer', () => {
             backlogTaskIds: [],
           }),
           ...expectTagUpdates({
-            tag1: { taskIds: ['parent-task'] },
+            tag1: { taskIds: ['parent-task', 'task1'] },
             TODAY: { taskIds: [] },
+          }),
+        },
+        action,
+        mockReducer,
+        testState,
+      );
+    });
+
+    it('should keep a tag the target parent does not have (#9651)', () => {
+      const base = createConvertToSubTaskState({ tagIds: ['tag2'] });
+      const testState = {
+        ...base,
+        [TAG_FEATURE_NAME]: {
+          ...base[TAG_FEATURE_NAME],
+          ids: [...(base[TAG_FEATURE_NAME].ids as string[]), 'tag2'],
+          entities: {
+            ...base[TAG_FEATURE_NAME].entities,
+            tag1: {
+              ...base[TAG_FEATURE_NAME].entities.tag1,
+              taskIds: ['parent-task'],
+            } as Tag,
+            tag2: createMockTag({ id: 'tag2', taskIds: ['task1'] }),
+          },
+        },
+      };
+      const action = createConvertToSubTaskAction();
+
+      metaReducer(testState, action);
+      expectStateUpdate(
+        {
+          ...expectTaskUpdate('task1', {
+            parentId: 'parent-task',
+            tagIds: ['tag2'],
+          }),
+          ...expectTagUpdates({
+            tag2: { taskIds: ['task1'] },
           }),
         },
         action,
@@ -834,10 +1129,10 @@ describe('taskSharedCrudMetaReducer', () => {
           ...expectTaskUpdate('task1', {
             parentId: 'parent-task',
             dueDay: undefined,
-            tagIds: [],
+            tagIds: ['tag1'],
           }),
           ...expectTagUpdates({
-            tag1: { taskIds: ['parent-task'] },
+            tag1: { taskIds: ['parent-task', 'task1'] },
             TODAY: { taskIds: [] },
           }),
           planner: jasmine.objectContaining({
@@ -971,6 +1266,21 @@ describe('taskSharedCrudMetaReducer', () => {
       );
     });
 
+    it('should remove the task from a project other than the payload`s (#11685)', () => {
+      // The receiving client still lists the task in the project it left:
+      // the payload names the project the deleting client held it in.
+      const testState = createStateWithExistingTasks(['task1', 'other-task'], [], [], []);
+      const action = createDeleteAction({ projectId: 'project-elsewhere' });
+
+      metaReducer(testState, action);
+      expectStateUpdate(
+        expectProjectUpdate('project1', { taskIds: ['other-task'] }),
+        action,
+        mockReducer,
+        testState,
+      );
+    });
+
     it('should delete task entity and handle subtasks', () => {
       const testState = createStateWithExistingTasks(
         ['task1', 'subtask1', 'other-task'],
@@ -1009,6 +1319,25 @@ describe('taskSharedCrudMetaReducer', () => {
         mockReducer,
         testState,
       );
+    });
+
+    it('should dismiss a deleted iCal event from future auto-imports', () => {
+      const testState = createStateWithExistingTasks(['task1'], [], [], []);
+      const action = createDeleteAction({
+        issueType: 'ICAL',
+        issueProviderId: 'calendar-provider',
+        issueId: 'calendar-event',
+      });
+
+      metaReducer(testState, action);
+
+      const updatedState = mockReducer.calls.mostRecent().args[0];
+      const taskState = updatedState[TASK_FEATURE_NAME] as unknown as {
+        dismissedCalendarAutoImportEventIdsByProvider?: Record<string, string[]>;
+      };
+      expect(taskState.dismissedCalendarAutoImportEventIdsByProvider).toEqual({
+        'calendar-provider': ['calendar-event'],
+      });
     });
 
     it('should handle task with subtasks removal from tags', () => {
@@ -1146,6 +1475,276 @@ describe('taskSharedCrudMetaReducer', () => {
         mockReducer,
         testState,
       );
+    });
+
+    it('should remove a deleted subtask id from its parent subTaskIds and recalc its times', () => {
+      const testState = createStateWithExistingTasks(['parent1'], [], [], []);
+      const parent = createMockTask({
+        id: 'parent1',
+        projectId: 'project1',
+        subTaskIds: ['sub1', 'sub2'],
+        timeSpentOnDay: { '2026-09-08': 150 },
+        timeSpent: 150,
+        timeEstimate: 90,
+      });
+      const sub1 = createMockTask({
+        id: 'sub1',
+        projectId: 'project1',
+        parentId: 'parent1',
+        timeSpentOnDay: { '2026-09-08': 100 },
+        timeSpent: 100,
+        timeEstimate: 60,
+      });
+      const sub2 = createMockTask({
+        id: 'sub2',
+        projectId: 'project1',
+        parentId: 'parent1',
+        timeSpentOnDay: { '2026-09-08': 50 },
+        timeSpent: 50,
+        timeEstimate: 80,
+      });
+      testState[TASK_FEATURE_NAME] = {
+        ...testState[TASK_FEATURE_NAME],
+        ids: ['parent1', 'sub1', 'sub2'],
+        entities: { parent1: parent, sub1, sub2 },
+      };
+
+      const action = TaskSharedActions.deleteTasks({ taskIds: ['sub1'] });
+      metaReducer(testState, action);
+
+      const resultState = mockReducer.calls.mostRecent().args[0] as RootState;
+      expect(resultState[TASK_FEATURE_NAME].entities['sub1']).toBeUndefined();
+      expect(resultState[TASK_FEATURE_NAME].entities['sub2']).toBeDefined();
+      const resultParent = resultState[TASK_FEATURE_NAME].entities['parent1'];
+      expect(resultParent?.subTaskIds).toEqual(['sub2']);
+      expect(resultParent?.timeSpent).toBe(50);
+      expect(resultParent?.timeSpentOnDay).toEqual({ '2026-09-08': 50 });
+      // time left of the remaining subtask: 80 - 50
+      expect(resultParent?.timeEstimate).toBe(30);
+    });
+
+    it('should match the singular delete path when a parent loses every subtask', () => {
+      const makeState = (): RootState => {
+        const s = createStateWithExistingTasks(['parent1'], [], [], []);
+        s[TASK_FEATURE_NAME] = {
+          ...s[TASK_FEATURE_NAME],
+          ids: ['parent1', 'sub1', 'sub2'],
+          entities: {
+            parent1: createMockTask({
+              id: 'parent1',
+              projectId: 'project1',
+              subTaskIds: ['sub1', 'sub2'],
+              timeSpentOnDay: { '2026-09-08': 150 },
+              timeSpent: 150,
+              timeEstimate: 140,
+            }),
+            sub1: createMockTask({
+              id: 'sub1',
+              projectId: 'project1',
+              parentId: 'parent1',
+              timeSpentOnDay: { '2026-09-08': 100 },
+              timeSpent: 100,
+              timeEstimate: 60,
+            }),
+            sub2: createMockTask({
+              id: 'sub2',
+              projectId: 'project1',
+              parentId: 'parent1',
+              timeSpentOnDay: { '2026-09-08': 50 },
+              timeSpent: 50,
+              timeEstimate: 80,
+            }),
+          },
+        };
+        return s;
+      };
+      const parentAfter = (): Task | undefined =>
+        (mockReducer.calls.mostRecent().args[0] as RootState)[TASK_FEATURE_NAME].entities[
+          'parent1'
+        ] as Task | undefined;
+
+      metaReducer(
+        makeState(),
+        TaskSharedActions.deleteTasks({ taskIds: ['sub1', 'sub2'] }),
+      );
+      const bulkParent = parentAfter();
+
+      // Two subtasks on purpose: with only one there is no intermediate
+      // recalculation, so both orderings agree and the test cannot discriminate.
+      // Deleting them one at a time is the behaviour the bulk path must match.
+      let sequentialState = makeState();
+      for (const id of ['sub1', 'sub2']) {
+        const subTask = sequentialState[TASK_FEATURE_NAME].entities[id] as Task;
+        metaReducer(
+          sequentialState,
+          TaskSharedActions.deleteTask({
+            task: { ...subTask, subTasks: [] } as unknown as TaskWithSubTasks,
+          }),
+        );
+        sequentialState = mockReducer.calls.mostRecent().args[0] as RootState;
+      }
+      const sequentialParent = sequentialState[TASK_FEATURE_NAME].entities['parent1'] as
+        | Task
+        | undefined;
+
+      expect(bulkParent?.subTaskIds).toEqual([]);
+      // Recalculating from the emptied subTaskIds instead would zero all three.
+      expect(bulkParent?.timeSpent).toBe(50);
+      expect(bulkParent?.timeSpentOnDay).toEqual({ '2026-09-08': 50 });
+      expect(bulkParent?.timeEstimate).toBe(80);
+      expect(bulkParent).toEqual(sequentialParent);
+    });
+
+    it('should inherit the last-listed subtask times when all subtasks go at once', () => {
+      const testState = createStateWithExistingTasks(['parent1'], [], [], []);
+      const parent = createMockTask({
+        id: 'parent1',
+        projectId: 'project1',
+        subTaskIds: ['sub1', 'sub2'],
+        timeSpentOnDay: { '2026-09-08': 150 },
+        timeSpent: 150,
+        timeEstimate: 140,
+      });
+      const sub1 = createMockTask({
+        id: 'sub1',
+        projectId: 'project1',
+        parentId: 'parent1',
+        timeSpentOnDay: { '2026-09-08': 100 },
+        timeSpent: 100,
+        timeEstimate: 60,
+      });
+      const sub2 = createMockTask({
+        id: 'sub2',
+        projectId: 'project1',
+        parentId: 'parent1',
+        timeSpentOnDay: { '2026-09-08': 50 },
+        timeSpent: 50,
+        timeEstimate: 80,
+      });
+      testState[TASK_FEATURE_NAME] = {
+        ...testState[TASK_FEATURE_NAME],
+        ids: ['parent1', 'sub1', 'sub2'],
+        entities: { parent1: parent, sub1, sub2 },
+      };
+
+      // Deliberately reversed against subTaskIds order: the outcome must follow
+      // the parent's list order, not the payload order, so every client replays
+      // the same state.
+      const action = TaskSharedActions.deleteTasks({ taskIds: ['sub2', 'sub1'] });
+      metaReducer(testState, action);
+
+      const resultParent = (mockReducer.calls.mostRecent().args[0] as RootState)[
+        TASK_FEATURE_NAME
+      ].entities['parent1'];
+      expect(resultParent?.subTaskIds).toEqual([]);
+      expect(resultParent?.timeSpentOnDay).toEqual({ '2026-09-08': 50 });
+      expect(resultParent?.timeSpent).toBe(50);
+      expect(resultParent?.timeEstimate).toBe(80);
+    });
+
+    it('should not touch a parent that is deleted in the same action', () => {
+      const testState = createStateWithExistingTasks(['parent1'], [], [], []);
+      const parent = createMockTask({
+        id: 'parent1',
+        projectId: 'project1',
+        subTaskIds: ['sub1'],
+      });
+      const sub1 = createMockTask({
+        id: 'sub1',
+        projectId: 'project1',
+        parentId: 'parent1',
+      });
+      testState[TASK_FEATURE_NAME] = {
+        ...testState[TASK_FEATURE_NAME],
+        ids: ['parent1', 'sub1'],
+        entities: { parent1: parent, sub1 },
+      };
+
+      const action = TaskSharedActions.deleteTasks({ taskIds: ['sub1', 'parent1'] });
+      metaReducer(testState, action);
+
+      const resultState = mockReducer.calls.mostRecent().args[0] as RootState;
+      expect(resultState[TASK_FEATURE_NAME].entities['parent1']).toBeUndefined();
+      expect(resultState[TASK_FEATURE_NAME].entities['sub1']).toBeUndefined();
+      expect(resultState[TASK_FEATURE_NAME].ids).toEqual([]);
+    });
+
+    it('should clear currentTaskId when the tracked subtask goes with its deleted parent', () => {
+      const testState = createStateWithExistingTasks(['parent1'], [], [], []);
+      const parent = createMockTask({
+        id: 'parent1',
+        projectId: 'project1',
+        subTaskIds: ['sub1'],
+      });
+      const sub1 = createMockTask({
+        id: 'sub1',
+        projectId: 'project1',
+        parentId: 'parent1',
+      });
+      testState[TASK_FEATURE_NAME] = {
+        ...testState[TASK_FEATURE_NAME],
+        ids: ['parent1', 'sub1'],
+        entities: { parent1: parent, sub1 },
+        currentTaskId: 'sub1',
+      };
+
+      const action = TaskSharedActions.deleteTasks({ taskIds: ['parent1'] });
+      metaReducer(testState, action);
+
+      const resultState = mockReducer.calls.mostRecent().args[0] as RootState;
+      expect(resultState[TASK_FEATURE_NAME].currentTaskId).toBeNull();
+    });
+
+    it('should carry and apply iCal dismissals for deterministic remote replay', () => {
+      const calendarTask = createMockTask({
+        id: 'task1',
+        issueType: 'ICAL',
+        issueProviderId: 'calendar-provider',
+        issueId: 'calendar-event',
+      });
+      const action = TaskSharedActions.deleteTasks({
+        taskIds: ['task1'],
+        tasks: [calendarTask],
+      });
+
+      expect(
+        (
+          action as unknown as {
+            calendarAutoImportDismissals?: {
+              issueProviderId: string;
+              issueId: string;
+            }[];
+          }
+        ).calendarAutoImportDismissals,
+      ).toEqual([{ issueProviderId: 'calendar-provider', issueId: 'calendar-event' }]);
+
+      const remoteAction = {
+        type: action.type,
+        taskIds: action.taskIds,
+        calendarAutoImportDismissals: action.calendarAutoImportDismissals,
+        meta: action.meta,
+      };
+      metaReducer(createBaseState(), remoteAction);
+      const updatedState = mockReducer.calls.mostRecent().args[0];
+      const taskState = updatedState[TASK_FEATURE_NAME] as unknown as {
+        dismissedCalendarAutoImportEventIdsByProvider?: Record<string, string[]>;
+      };
+      expect(taskState.dismissedCalendarAutoImportEventIdsByProvider).toEqual({
+        'calendar-provider': ['calendar-event'],
+      });
+    });
+
+    it('should ignore malformed calendar dismissal markers during remote replay', () => {
+      const action = {
+        ...TaskSharedActions.deleteTasks({ taskIds: ['missing-task'] }),
+        calendarAutoImportDismissals: [
+          null,
+          { issueProviderId: 'calendar-provider' },
+          { issueProviderId: 123, issueId: 'calendar-event' },
+        ],
+      } as unknown as Action;
+
+      expect(() => metaReducer(createBaseState(), action)).not.toThrow();
     });
 
     it('should preserve currentTaskId when not in deleted tasks', () => {
@@ -1363,6 +1962,26 @@ describe('taskSharedCrudMetaReducer', () => {
         mockReducer,
         testState,
       );
+    });
+
+    it('should clear dueDay when dueWithTime is set (#11263)', () => {
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      const testState = createStateWithExistingTasks(['task1'], [], []);
+      testState[TASK_FEATURE_NAME].entities.task1 = createMockTask({
+        id: 'task1',
+        dueDay: getDbDateStr(tomorrow),
+      });
+      const dueWithTime = new Date(tomorrow).setHours(16, 0, 0, 0);
+
+      const result = metaReducer(
+        testState,
+        createUpdateTaskAction('task1', { dueWithTime }),
+      );
+
+      const stored = result[TASK_FEATURE_NAME].entities['task1'] as Task;
+      expect(stored.dueWithTime).toBe(dueWithTime);
+      expect(stored.dueDay).toBeUndefined();
     });
 
     it('should atomically move a task and its subtasks to another project', () => {
@@ -1933,6 +2552,22 @@ describe('taskSharedCrudMetaReducer', () => {
       ).not.toContain('task1');
     });
 
+    // Won't do is a `wontDoOn` equal to `doneOn`: reopening clears `doneOn`
+    // and completing stamps a new one, so the old `wontDoOn` stops counting.
+    it("leaves a completed task after won't do, reopen and complete", () => {
+      let state: RootState = createStateWithExistingTasks(['task1'], [], ['task1']);
+      const taskAfter = (changes: Partial<Task>): Task => {
+        state = metaReducer(state, createUpdateTaskAction('task1', changes));
+        return state[TASK_FEATURE_NAME].entities['task1'] as Task;
+      };
+
+      expect(isWontDoTask(taskAfter(getWontDoChanges(1000)))).toBe(true);
+      const reopened = taskAfter({ isDone: false });
+      expect(reopened.doneOn).toBeUndefined();
+      expect(reopened.wontDoOn).toBe(1000);
+      expect(isCompletedTask(taskAfter({ isDone: true }))).toBe(true);
+    });
+
     it('should add completed task to TODAY_TAG.taskIds', () => {
       const testState = createStateWithExistingTasks(['task1'], [], ['task1']);
       (testState[TASK_FEATURE_NAME].entities['task1'] as any).dueDay = getDbDateStr();
@@ -2278,6 +2913,38 @@ describe('taskSharedCrudMetaReducer', () => {
       const todayTag = resultState[TAG_FEATURE_NAME].entities['TODAY'] as Tag;
       expect(todayTag.taskIds).not.toContain('task1');
       expect(resultState.planner.days[newDay]).toContain('task1');
+    });
+
+    it('should remove task from its old planner day when dueWithTime is set (#11522)', () => {
+      const oldDay = '2099-12-20';
+      const testState = createStateWithExistingTasks(['task1'], [], ['task1']);
+      (testState[TASK_FEATURE_NAME].entities['task1'] as any).dueDay = oldDay;
+      (testState as any).planner = {
+        days: { [oldDay]: ['task1', 'other-task'] },
+        addPlannedTasksDialogLastShown: undefined,
+      };
+      const dueWithTime = new Date(2099, 11, 25, 16, 0, 0, 0).getTime();
+
+      metaReducer(testState, createUpdateTaskAction('task1', { dueWithTime }));
+      const resultState = mockReducer.calls.mostRecent().args[0] as any;
+      expect(resultState.planner.days[oldDay]).toEqual(['other-task']);
+    });
+
+    it('should keep the Today order when a task due today gets a time today', () => {
+      const todayStr = getDbDateStr();
+      const testState = createStateWithExistingTasks(
+        ['task1', 'task2'],
+        [],
+        ['task1', 'task2'],
+        ['task1', 'task2'],
+      );
+      (testState[TASK_FEATURE_NAME].entities['task1'] as any).dueDay = todayStr;
+      const dueWithTime = new Date().setHours(23, 0, 0, 0);
+
+      metaReducer(testState, createUpdateTaskAction('task1', { dueWithTime }));
+      const resultState = mockReducer.calls.mostRecent().args[0] as any;
+      const todayTag = resultState[TAG_FEATURE_NAME].entities['TODAY'] as Tag;
+      expect(todayTag.taskIds).toEqual(['task1', 'task2']);
     });
 
     it('should not update planner when dueDay does not change', () => {
@@ -2634,6 +3301,34 @@ describe('taskSharedCrudMetaReducer', () => {
       expect(restoredTask).toBeDefined();
       expect(restoredTask.modified).toBeGreaterThanOrEqual(beforeRestore);
       expect(restoredTask.modified).not.toEqual(oldTimestamp);
+    });
+
+    it('should undo the calendar event dismissal when restoring a deleted task', () => {
+      const testState = createBaseState();
+      testState[TASK_FEATURE_NAME] = {
+        ...testState[TASK_FEATURE_NAME],
+        dismissedCalendarAutoImportEventIdsByProvider: {
+          'calendar-provider': ['calendar-event'],
+        },
+      } as (typeof testState)[typeof TASK_FEATURE_NAME];
+      const calendarTask = createMockTask({
+        id: 'calendar-task',
+        issueType: 'ICAL',
+        issueProviderId: 'calendar-provider',
+        issueId: 'calendar-event',
+      });
+      const action = createRestoreAction({
+        taskOverrides: calendarTask,
+        deletedTaskEntities: { 'calendar-task': calendarTask },
+      });
+
+      metaReducer(testState, action);
+
+      const updatedState = mockReducer.calls.mostRecent().args[0];
+      const taskState = updatedState[TASK_FEATURE_NAME] as unknown as {
+        dismissedCalendarAutoImportEventIdsByProvider?: Record<string, string[]>;
+      };
+      expect(taskState.dismissedCalendarAutoImportEventIdsByProvider).toEqual({});
     });
 
     it('should restore task to project taskIds', () => {

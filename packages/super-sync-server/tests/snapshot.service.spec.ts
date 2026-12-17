@@ -234,6 +234,8 @@ describe('SnapshotService', () => {
           lastSnapshotSeq: 10,
           snapshotData: expect.any(Buffer),
         }),
+        // The just-written blob is not read back.
+        select: { userId: true },
       });
       expect(result.cached).toBe(true);
       expect(result.bytesWritten).toBeGreaterThan(0);
@@ -404,6 +406,7 @@ describe('SnapshotService', () => {
       expect(result.state).toEqual({});
       expect(createSpy).toHaveBeenCalledWith({
         data: expect.objectContaining({ userId: 1, lastSnapshotSeq: 0 }),
+        select: { userId: true },
       });
     });
 
@@ -415,6 +418,7 @@ describe('SnapshotService', () => {
 
       expect(prisma.userSyncState.create).toHaveBeenCalledWith({
         data: expect.objectContaining({ userId: 99, lastSnapshotSeq: 1 }),
+        select: { userId: true },
       });
     });
   });
@@ -1381,7 +1385,7 @@ describe('SnapshotService', () => {
       );
     });
 
-    it('should reject historical snapshot generation when replay cannot reach targetSeq', async () => {
+    it('should reject a historical target when no retained history is available', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn) => {
         const mockTx = {
           userSyncState: {
@@ -1403,7 +1407,7 @@ describe('SnapshotService', () => {
       });
 
       await expect(service.generateSnapshotAtSeq(1, 5)).rejects.toThrow(
-        'SNAPSHOT_REPLAY_INCOMPLETE',
+        'Target sequence 5 is no longer available',
       );
     });
 

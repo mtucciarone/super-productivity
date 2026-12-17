@@ -1,6 +1,6 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { uuidv7 } from 'uuidv7';
-import { SuperSyncUploadSnapshotRequestSchema } from '@sp/shared-schema';
+import { SuperSyncUploadSnapshotRequestSchema } from '@sp/shared-schema/supersync-http-contract';
 import { prisma } from '../db';
 import { Logger } from '../logger';
 import { getAuthUser } from '../middleware';
@@ -24,6 +24,8 @@ import {
   MAX_COMPRESSED_SIZE_SNAPSHOT,
   MAX_DECOMPRESSED_SIZE_SNAPSHOT,
   sendCompressedBodyParseFailure,
+  sendE2eeRequiredReply,
+  violatesE2eeGate,
 } from './sync.routes.payload';
 import {
   applyStorageUsageDelta,
@@ -32,10 +34,15 @@ import {
   enforceStorageQuota,
   findExistingSyncImport,
   isIdempotentSyncImportRetry,
-  sendQuotaExceededReply,
+  rejectIfOverStorageQuota,
   sendSyncImportExistsReply,
 } from './sync.routes.quota';
 import { createSnapshotRequestFingerprint } from './services/request-deduplication.service';
+
+// The pre-gate runs before the snapshot size is known. Quota checks allow
+// `used + delta <= quota`, so a delta of 1 rejects at `used >= quota`; 0 would
+// let an account sitting exactly at quota through to the expensive preparation.
+const SNAPSHOT_PRE_GATE_DELTA_BYTES = 1;
 
 export const uploadSnapshotHandler = async (
   req: FastifyRequest<{ Body: unknown }>,
@@ -112,6 +119,21 @@ export const uploadSnapshotHandler = async (
       snapshotOpType === 'REPAIR' &&
       repairBaseServerSeq === undefined &&
       isCleanSlate === true;
+
+    // Encrypted-only ingress gate: applies to every snapshot op type,
+    // including SYNC_IMPORT, BACKUP_IMPORT, and REPAIR — the legacy plaintext
+    // repair upload is no longer externally reachable. Runs BEFORE
+    // fingerprinting, dedup, quota work, and prepareSnapshotCache, so a
+    // rejected upload leaves no server-side trace and burns no CPU on the
+    // full-state hash or gzip.
+    if (violatesE2eeGate({ isPayloadEncrypted, payload: state })) {
+      return sendE2eeRequiredReply(reply, userId, {
+        clientId,
+        surface: 'snapshot',
+        opsCount: 1,
+      });
+    }
+
     const syncService = getSyncService();
     // Lazy + memoized: fingerprinting stable-stringifies + SHA-256-hashes the
     // full (possibly multi-MB plaintext) snapshot state. It must not run
@@ -158,32 +180,20 @@ export const uploadSnapshotHandler = async (
     }
 
     // Cheap pre-quota gate BEFORE prepareSnapshotCache so quota-exhausted
-    // clients can't burn CPU on JSON.stringify + zlib.gzipSync. Uses only
-    // the cached counter; if it says we're already at quota, reconcile
-    // once before rejecting — a stale-high counter would otherwise lock
-    // out a user whose new snapshot would actually shrink storage. Skip
-    // for clean-slate which wipes existing usage. REPAIR also skips this cheap
-    // gate so a response-loss retry can reach the durable op-id check inside
-    // the lock; a genuinely new REPAIR still gets the full quota check below.
+    // clients can't burn CPU on JSON.stringify + zlib.gzipSync. Reconciles a
+    // stale-high counter once before rejecting — it would otherwise lock out a
+    // user whose new snapshot would actually shrink storage — and never runs
+    // destructive cleanup. Skip for clean-slate which wipes existing usage.
+    // REPAIR also skips this cheap gate so a response-loss retry can reach the
+    // durable op-id check inside the lock; a genuinely new REPAIR still gets
+    // the full quota check below.
     if (!shouldCleanSlate && snapshotOpType !== 'REPAIR') {
-      let cachedInfo = await syncService.getStorageInfo(userId);
-      if (cachedInfo.storageUsedBytes >= cachedInfo.storageQuotaBytes) {
-        try {
-          await syncService.updateStorageUsage(userId);
-          cachedInfo = await syncService.getStorageInfo(userId);
-        } catch (err) {
-          Logger.warn(
-            `[user:${userId}] Snapshot pre-gate reconcile failed: ${errorMessage(err)}`,
-          );
-        }
-        if (cachedInfo.storageUsedBytes >= cachedInfo.storageQuotaBytes) {
-          return sendQuotaExceededReply(reply, {
-            storageUsedBytes: cachedInfo.storageUsedBytes,
-            storageQuotaBytes: cachedInfo.storageQuotaBytes,
-            autoCleanupAttempted: false,
-          });
-        }
-      }
+      const quotaOk = await rejectIfOverStorageQuota(
+        userId,
+        SNAPSHOT_PRE_GATE_DELTA_BYTES,
+        reply,
+      );
+      if (!quotaOk) return;
     }
 
     // Pin the fingerprint BEFORE processing mutates anything, but AFTER the
@@ -236,6 +246,8 @@ export const uploadSnapshotHandler = async (
       vectorClock,
       timestamp: Date.now(),
       schemaVersion: schemaVersion ?? 1,
+      // Always true post-E2EE gate; the `?? false` fallback is dead and goes
+      // with the rest of the plaintext handling in eradication plan Step 3.
       isPayloadEncrypted: isPayloadEncrypted ?? false,
       syncImportReason,
       repairBaseServerSeq,
@@ -347,9 +359,15 @@ export const uploadSnapshotHandler = async (
         // replacement delta; checking only the request body can under-count by
         // nearly 2x because the server stores both the op and snapshot cache.
         if (shouldCleanSlate) {
+          // Encrypted snapshots are never cached (cacheSnapshotIfReplayable
+          // skips them), so their replacement footprint is the op row alone;
+          // charging the phantom cache bytes would 413 near-quota clean-slate
+          // uploads for storage that never materializes.
           const finalStorageBytes =
             estimatedOpStorageBytes +
-            (preparedSnapshot.cacheable ? preparedSnapshot.bytes : 0);
+            (preparedSnapshot.cacheable && !op.isPayloadEncrypted
+              ? preparedSnapshot.bytes
+              : 0);
           const quotaOk = await enforceCleanSlateStorageQuota(
             userId,
             finalStorageBytes,
@@ -357,6 +375,8 @@ export const uploadSnapshotHandler = async (
           );
           if (!quotaOk) return null;
         } else {
+          // Unreachable post-E2EE gate (op.isPayloadEncrypted is always
+          // true here); removed in eradication plan Step 3.
           // Encrypted ops never use the server snapshot cache (server can't
           // decrypt), so the cache delta is exactly zero for them. For
           // unencrypted ops, the eventual cacheSnapshot call either writes

@@ -34,6 +34,7 @@ export { classifyOpAgainstSyncImport } from './sync-import-filter';
 // Host-configured sync file prefix helpers.
 export { createSyncFilePrefixHelpers } from './sync-file-prefix';
 export type {
+  SyncFileHeadShape,
   SyncFilePrefixInvalidPrefixDetails,
   SyncFilePrefixParams,
   SyncFilePrefixParamsOutput,
@@ -57,6 +58,7 @@ export {
   decryptBatchSettled,
   deriveKeyFromPassword,
   clearSessionKeyCache,
+  DecryptFailedError,
   getSessionKeyCacheStats,
   getArgon2Params,
   isCryptoSubtleAvailable,
@@ -64,6 +66,23 @@ export {
   setLegacyKdfWarningHandler,
 } from './encryption';
 export type { DerivedKey, DecryptSettledItem } from './encryption';
+
+// Agent task capture: open captures the SuperSync server sealed to the
+// user's key. Wire format in encryption/capture-open.ts.
+export {
+  captureKeyFingerprint,
+  CaptureOpenError,
+  generateCaptureKeyPair,
+  openCapture,
+} from './encryption/capture-open';
+export type { CaptureKeyPair, CaptureOpenErrorCode } from './encryption/capture-open';
+
+// Structural ciphertext-transport classifier — used by the SuperSync server's
+// encrypted-only ingress gate (E2EE_REQUIRED). Shape check only, never proof.
+export {
+  isEncryptedPayloadTransportShape,
+  MIN_ENCRYPTED_PAYLOAD_TRANSPORT_BYTES,
+} from './encryption/transport-shape';
 
 // Generic error helpers.
 export { extractErrorMessage } from './error.util';
@@ -113,8 +132,6 @@ export {
 export type {
   ActionDispatchPort,
   ArchiveSideEffectPort,
-  ConflictUiDialogRequest,
-  ConflictUiPort,
   DeferredLocalActionsPort,
   OperationApplyPort,
   ReducerCommitAwareOperationApplyPort,
@@ -129,10 +146,8 @@ export {
   isIdenticalConflict,
   partitionLwwResolutions,
   planLwwConflictResolutions,
-  suggestConflictResolution,
 } from './conflict-resolution';
 export type {
-  ConflictResolutionSuggestion,
   EntityConflictLike,
   LwwConflictResolutionPlan,
   LwwConflictResolutionReason,
@@ -166,4 +181,4 @@ export { NOOP_SYNC_LOGGER, toSyncLogError } from './sync-logger';
 export type { SyncLogError, SyncLogMeta, SyncLogger } from './sync-logger';
 
 // Entity key encoding helpers.
-export { toEntityKey, parseEntityKey } from './entity-key.util';
+export { toEntityKey } from './entity-key.util';

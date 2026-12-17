@@ -1,7 +1,7 @@
 import { effect, inject, Injectable, signal } from '@angular/core';
 import { BehaviorSubject, combineLatest, Observable, of } from 'rxjs';
 import { first, map, shareReplay, switchMap, tap } from 'rxjs/operators';
-import { selectAllTasksWithDueTime } from '../tasks/store/task.selectors';
+import { selectAllTasksWithDueTimeSorted } from '../tasks/store/task.selectors';
 import { Store } from '@ngrx/store';
 import { CalendarIntegrationService } from '../calendar-integration/calendar-integration.service';
 import { PlannerDay } from './planner.model';
@@ -17,6 +17,7 @@ import { getDiffInDays } from '../../util/get-diff-in-days';
 import { selectActiveTaskRepeatCfgs } from '../task-repeat-cfg/store/task-repeat-cfg.selectors';
 import { Log } from '../../core/log';
 import { LayoutService } from '../../core-ui/layout/layout.service';
+import { buildDayWindow } from './util/build-day-window';
 
 @Injectable({
   providedIn: 'root',
@@ -64,39 +65,28 @@ export class PlannerService {
     this._globalTrackingIntervalService.todayDateStr$,
     this.includedWeekDays$,
   ]).pipe(
+    // eslint-disable-next-line local-rules/no-user-content-in-logs -- grandfathered log baseline (2026-09), not yet triaged
     tap(([count, todayStr]) => Log.log('daysToShow$', { count, todayStr })),
-    map(([count, _, includedWeekDays]) => {
-      // Guard against empty includedWeekDays to prevent infinite loop
-      if (includedWeekDays.length === 0) {
-        return [];
-      }
-
-      const today = new Date().getTime();
-      const daysToShow: string[] = [];
-
-      // CRITICAL FIX: Loop until we have the required count of days
-      // (not just iterate N times which produces fewer days if weekends are excluded)
-      let daysAdded = 0;
-      let offset = 0;
-      while (daysAdded < count) {
-        // eslint-disable-next-line no-mixed-operators
-        const dayOfWeek = new Date(today + offset * 24 * 60 * 60 * 1000).getDay();
-        if (includedWeekDays.includes(dayOfWeek)) {
-          daysToShow.push(
-            // eslint-disable-next-line no-mixed-operators
-            this._dateService.todayStr(today + offset * 24 * 60 * 60 * 1000),
-          );
-          daysAdded++;
-        }
-        offset++;
-      }
-
-      return daysToShow;
-    }),
+    map(([count, _, includedWeekDays]) =>
+      buildDayWindow(
+        // Anchor on the logical day, not the raw clock: between calendar
+        // midnight and the configured start-of-next-day the window must still
+        // begin at (logical) today, or the tasks planned for it have no
+        // rendered day at all; ensureDayLoaded below can only extend the
+        // window forward.
+        this._dateService.getLogicalTodayDate(),
+        count,
+        includedWeekDays,
+        (d) => this._dateService.todayStr(d),
+      ),
+    ),
   );
 
+  // Snapshot-backed: emits only when a due-time task changes, so a tracking
+  // tick on an unscheduled task doesn't rebuild the planner-days selector.
+  // Sorted input is fine: scheduled items are re-sorted by start downstream.
   allDueWithTimeTasks$: Observable<TaskWithDueTime[]> = this._store.select(
-    selectAllTasksWithDueTime,
+    selectAllTasksWithDueTimeSorted,
   );
 
   // TODO this needs to be more performant
@@ -155,6 +145,11 @@ export class PlannerService {
   //   .select(selectTaskIdPlannedDayMap)
   //   // make this more performant by sharing stream
   //   .pipe(shareReplay(1));
+
+  /** Live planner days for fixed dates, e.g. next week in Finish day. */
+  getDays$(dayStrs: string[]): Observable<PlannerDay[]> {
+    return this._selectPlannerDaysFor$(of(dayStrs));
+  }
 
   getDayOnce$(dayStr: string): Observable<PlannerDay | undefined> {
     return this._selectPlannerDaysFor$(of([dayStr])).pipe(

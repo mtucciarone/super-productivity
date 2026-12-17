@@ -9,7 +9,7 @@ import { MatDialog } from '@angular/material/dialog';
 import { DateTimeFormatService } from 'src/app/core/date-time-format/date-time-format.service';
 import { SimpleCounter, SimpleCounterType } from '../simple-counter.model';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
-import { TranslateModule } from '@ngx-translate/core';
+import { provideTranslateService } from '@ngx-translate/core';
 import { EMPTY_SIMPLE_COUNTER } from '../simple-counter.const';
 import { GlobalTrackingIntervalService } from '../../../core/global-tracking-interval/global-tracking-interval.service';
 import { getDbDateStr } from '../../../util/get-db-date-str';
@@ -48,8 +48,9 @@ describe('HabitTrackerComponent', () => {
     todayDateStr = signal(getDbDateStr(logicalToday));
 
     await TestBed.configureTestingModule({
-      imports: [HabitTrackerComponent, NoopAnimationsModule, TranslateModule.forRoot()],
+      imports: [HabitTrackerComponent, NoopAnimationsModule],
       providers: [
+        provideTranslateService(),
         { provide: SimpleCounterService, useValue: simpleCounterService },
         { provide: MatDialog, useValue: matDialog },
         {
@@ -201,6 +202,122 @@ describe('HabitTrackerComponent', () => {
 
     expect(matDialog.open).toHaveBeenCalled();
   }));
+
+  describe('onCellClick', () => {
+    const mondayDow = 1;
+    const monday = '2026-05-18';
+
+    it('toggles a simple completion habit back off when it is already checked (#9970)', () => {
+      const checked = { ...mockCounter, countOnDay: { [monday]: 1 } };
+
+      component.onCellClick(checked, monday, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).toHaveBeenCalledWith(
+        'c1',
+        monday,
+        0,
+      );
+    });
+
+    it('checks a simple completion habit that is unchecked', () => {
+      component.onCellClick(mockCounter, monday, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).toHaveBeenCalledWith(
+        'c1',
+        monday,
+        1,
+      );
+    });
+
+    // The shipped "Coffee Counter" default is a plain tally: streaks off, and the
+    // settings dialog wipes streakMinValue to undefined whenever they are off.
+    it('keeps incrementing a plain tally with streaks off and no goal', () => {
+      const tally = {
+        ...mockCounter,
+        isTrackStreaks: false,
+        streakMinValue: undefined,
+        countOnDay: { [monday]: 3 },
+      };
+
+      component.onCellClick(tally, monday, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).toHaveBeenCalledWith(
+        'c1',
+        monday,
+        4,
+      );
+    });
+
+    it('keeps incrementing a goal based habit past its goal', () => {
+      const withGoal = {
+        ...mockCounter,
+        streakMinValue: 3,
+        countOnDay: { [monday]: 3 },
+      };
+
+      component.onCellClick(withGoal, monday, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).toHaveBeenCalledWith(
+        'c1',
+        monday,
+        4,
+      );
+    });
+  });
+
+  describe('onCellClick for an avoid habit', () => {
+    const mondayDow = 1;
+    const today = '2026-05-18';
+    const lastMonday = '2026-05-11';
+    const avoid: SimpleCounter = { ...mockCounter, streakDirection: 'avoid' };
+
+    it('ignores a tap before the first entry', () => {
+      component.onCellClick(
+        { ...avoid, countOnDay: { [today]: 0 } },
+        lastMonday,
+        mondayDow,
+      );
+
+      expect(simpleCounterService.setCounterForDate).not.toHaveBeenCalled();
+    });
+
+    it('ignores a tap before today when there is no entry yet', () => {
+      component.onCellClick(avoid, lastMonday, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).not.toHaveBeenCalled();
+    });
+
+    it('counts a slip from the first entry on', () => {
+      component.onCellClick(avoid, today, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).toHaveBeenCalledWith('c1', today, 1);
+    });
+
+    it('counts any day once streaks are off', () => {
+      const untracked = { ...avoid, isTrackStreaks: false, countOnDay: { [today]: 0 } };
+
+      component.onCellClick(untracked, lastMonday, mondayDow);
+
+      expect(simpleCounterService.setCounterForDate).toHaveBeenCalledWith(
+        'c1',
+        lastMonday,
+        1,
+      );
+    });
+  });
+
+  it('shows the count for a plain tally instead of a checkmark', () => {
+    const monday = '2026-05-18';
+    const tally = {
+      ...mockCounter,
+      isTrackStreaks: false,
+      streakMinValue: undefined,
+      countOnDay: { [monday]: 3 },
+    };
+
+    expect(component.isSimpleCompletion(tally)).toBe(false);
+    expect(component.getDisplayValue(tally, monday)).toBe('3');
+  });
 
   it('should prevent default and not open dialog on context menu if day is disabled', () => {
     const event = jasmine.createSpyObj('MouseEvent', ['preventDefault']);

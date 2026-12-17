@@ -1,9 +1,11 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { DEFAULT_DATE_INPUT_LOCALE } from '../../../core/date-time-format/date-input-locale';
 import { Component, signal } from '@angular/core';
 import { BehaviorSubject, of } from 'rxjs';
 import { Store } from '@ngrx/store';
 import { AddTaskBarComponent } from './add-task-bar.component';
 import { TaskService } from '../task.service';
+import { TaskSchedulingService } from '../task-scheduling.service';
 import { WorkContextService } from '../../work-context/work-context.service';
 import { ProjectService } from '../../project/project.service';
 import { TagService } from '../../tag/tag.service';
@@ -11,7 +13,7 @@ import { GlobalConfigService } from '../../config/global-config.service';
 import { AddTaskBarIssueSearchService } from './add-task-bar-issue-search.service';
 import { MatDialog } from '@angular/material/dialog';
 import { SnackService } from '../../../core/snack/snack.service';
-import { TranslateModule } from '@ngx-translate/core';
+import { provideTranslateService } from '@ngx-translate/core';
 import { Tag } from '../../tag/tag.model';
 import { Project } from '../../project/project.model';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
@@ -85,10 +87,12 @@ describe('AddTaskBarComponent Mentions Integration', () => {
       isEnableDeadline: true,
       isEnableProject: true,
     });
+    const taskSchedulingServiceSpy = jasmine.createSpyObj('TaskSchedulingService', [
+      'scheduleTask',
+    ]);
     const taskServiceSpy = jasmine.createSpyObj('TaskService', [
       'add',
       'getByIdOnce$',
-      'scheduleTask',
       'moveToCurrentWorkContext',
     ]);
     const workContextServiceSpy = jasmine.createSpyObj('WorkContextService', [], {
@@ -98,10 +102,9 @@ describe('AddTaskBarComponent Mentions Integration', () => {
     const projectServiceSpy = jasmine.createSpyObj('ProjectService', [], {
       list$: of(validProjects),
       listSorted$: of(validProjects),
-      listSortedForUI$: of(validProjects),
       listInTreeOrderForUI$: of(validProjects),
-      listSortedForUI: signal(validProjects),
       listInTreeOrderForUI: signal(validProjects),
+      listInTreeOrder: signal(validProjects),
     });
     tagsSubject = new BehaviorSubject(validTags);
     const tagServiceSpy = jasmine.createSpyObj('TagService', ['addTag'], {
@@ -117,6 +120,7 @@ describe('AddTaskBarComponent Mentions Integration', () => {
       localization: () => ({ timeLocale: DEFAULT_LOCALE }),
       misc$: miscSubject,
       tasks$: new BehaviorSubject({ defaultProjectId: null }),
+      cfg: () => undefined,
     });
     const addTaskBarIssueSearchServiceSpy = jasmine.createSpyObj(
       'AddTaskBarIssueSearchService',
@@ -131,6 +135,7 @@ describe('AddTaskBarComponent Mentions Integration', () => {
       'DateTimeFormatService',
       ['currentLocale', 'textLocale'],
       {
+        dateInputLocale: () => DEFAULT_DATE_INPUT_LOCALE,
         dateFormat: () => ({
           parse: 'MM/dd/yyyy',
           display: { dateInput: 'MM/dd/yyyy' },
@@ -145,14 +150,11 @@ describe('AddTaskBarComponent Mentions Integration', () => {
     });
 
     await TestBed.configureTestingModule({
-      imports: [
-        TestHostComponent,
-        AddTaskBarComponent,
-        NoopAnimationsModule,
-        TranslateModule.forRoot(),
-      ],
+      imports: [TestHostComponent, AddTaskBarComponent, NoopAnimationsModule],
       providers: [
+        provideTranslateService(),
         { provide: TaskService, useValue: taskServiceSpy },
+        { provide: TaskSchedulingService, useValue: taskSchedulingServiceSpy },
         { provide: WorkContextService, useValue: workContextServiceSpy },
         { provide: ProjectService, useValue: projectServiceSpy },
         { provide: TagService, useValue: tagServiceSpy },
@@ -208,16 +210,6 @@ describe('AddTaskBarComponent Mentions Integration', () => {
     });
 
     it('should handle empty tags array gracefully', (done) => {
-      tagsSubject.next([]);
-
-      component.mentionCfg$.subscribe((config) => {
-        const tagMention = config.mentions!.find((m) => m.triggerChar === '#');
-        expect(tagMention!.items).toEqual([]);
-        done();
-      });
-    });
-
-    it('should handle undefined tags array gracefully', (done) => {
       tagsSubject.next([]);
 
       component.mentionCfg$.subscribe((config) => {

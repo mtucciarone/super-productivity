@@ -15,7 +15,6 @@ import {
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatCalendar, MatCalendarView } from '@angular/material/datepicker';
-import { MatButtonModule } from '@angular/material/button';
 import { MatIcon } from '@angular/material/icon';
 import {
   MatFormField,
@@ -26,23 +25,45 @@ import {
 import { MatInput } from '@angular/material/input';
 import { MatSelect } from '@angular/material/select';
 import { MatOption } from '@angular/material/core';
-import { MatTooltip } from '@angular/material/tooltip';
-import { TranslateModule, TranslatePipe } from '@ngx-translate/core';
+import { TranslatePipe } from '@ngx-translate/core';
 import { T } from '../../t.const';
 import { DateService } from '../../core/date/date.service';
+import { getDbDateStr } from '../../util/get-db-date-str';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { GlobalConfigService } from '../../features/config/global-config.service';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import {
   TaskReminderOption,
   TaskReminderOptionId,
 } from '../../features/tasks/task.model';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { TASK_REMINDER_OPTIONS } from '../../features/planner/dialog-schedule-task/task-reminder-options.const';
 import { TimeStepDirective } from '../time-step/time-step.directive';
+import { TimeHourTypeaheadDirective } from '../time-hour-typeahead/time-hour-typeahead.directive';
+import { MatTimepicker, MatTimepickerInput } from '@angular/material/timepicker';
+import { TimepickerClockStrDirective } from '../timepicker-clock-str/timepicker-clock-str.directive';
+import { DateTimeFormatService } from '../../core/date-time-format/date-time-format.service';
 import { expandFadeAnimation } from '../animations/expand.ani';
 import { fadeAnimation } from '../animations/fade.ani';
-import { getClockStringFromHours } from '../../util/get-clock-string-from-hours';
 import { IS_ELECTRON_TOKEN } from '../../app.constants';
+import { IS_ANDROID_WEB_VIEW_TOKEN } from '../../util/is-android-web-view';
 
 const DEFAULT_TIME = '09:00';
+
+export type QuickAccessId = 'today' | 'tomorrow' | 'nextWeek' | 'nextMonth';
+
+/**
+ * Quick access shortcuts, rendered as icon + visible label. The label doubles as
+ * the accessible name — an aria-label with richer wording ("Schedule next week")
+ * would diverge from the visible text in every locale that translates one string
+ * and falls back to English for the other, failing WCAG 2.5.3 (Label in Name).
+ */
+const QUICK_ACCESS_ITEMS = [
+  { id: 'today', icon: 'wb_sunny', label: T.G.TODAY },
+  { id: 'tomorrow', icon: 'wb_twilight', label: T.G.TOMORROW },
+  { id: 'nextWeek', icon: 'next_week', label: T.G.NEXT_WEEK },
+  { id: 'nextMonth', icon: 'bedtime', label: T.G.NEXT_MONTH },
+] as const satisfies readonly { id: QuickAccessId; icon: string; label: string }[];
 
 @Component({
   selector: 'datetime-picker',
@@ -50,7 +71,6 @@ const DEFAULT_TIME = '09:00';
   imports: [
     FormsModule,
     MatCalendar,
-    MatButtonModule,
     MatIcon,
     MatFormField,
     MatLabel,
@@ -59,10 +79,12 @@ const DEFAULT_TIME = '09:00';
     MatInput,
     MatSelect,
     MatOption,
-    MatTooltip,
-    TranslateModule,
     TranslatePipe,
     TimeStepDirective,
+    TimeHourTypeaheadDirective,
+    MatTimepicker,
+    MatTimepickerInput,
+    TimepickerClockStrDirective,
   ],
   templateUrl: './datetime-picker.component.html',
   styleUrl: './datetime-picker.component.scss',
@@ -75,6 +97,8 @@ export class DateTimePickerComponent implements AfterViewInit {
   private readonly _cdr = inject(ChangeDetectorRef);
   private _el = inject(ElementRef);
   private readonly _isElectron = inject(IS_ELECTRON_TOKEN);
+  private readonly _isAndroidWebView = inject(IS_ANDROID_WEB_VIEW_TOKEN);
+  readonly useNativeTimeInput = inject(DateTimeFormatService).useNativeTimeInput;
 
   // Inputs
   selectedDate = input<Date | null>(null);
@@ -85,23 +109,29 @@ export class DateTimePickerComponent implements AfterViewInit {
   timeLabel = input<string>('Time');
   reminderLabel = input<string>(T.F.TASK.D_SCHEDULE_TASK.REMIND_AT);
   showQuickAccess = input<boolean>(true);
-  quickAccessTranslationPrefix = input<string>('F.TASK.D_SCHEDULE_TASK');
+  /**
+   * The host combines the picked date and time as a logical day (#12012), so a
+   * defaulted date must be the logical day the defaulted time belongs to.
+   */
+  isLogicalDay = input<boolean>(false);
 
   // Outputs
   dateSelected = output<Date>();
   timeChanged = output<string | null>();
   reminderChanged = output<TaskReminderOptionId>();
-  quickAccessClick = output<'today' | 'tomorrow' | 'nextWeek' | 'nextMonth'>();
+  quickAccessClick = output<QuickAccessId>();
   enterSubmit = output<void>();
 
   // Template variables
   T: typeof T = T;
+  quickAccessItems = QUICK_ACCESS_ITEMS;
   isInitValOnTimeFocus = true;
   isShowEnterMsg = false;
   @HostBinding('class.sp-hide-cursor') isKeyboardNavigating = false;
   @HostBinding('class.sp-initial-focus') isInitialFocus = true;
 
   readonly calendar = viewChild(MatCalendar);
+  private readonly _timepicker = viewChild(MatTimepicker);
 
   readonly isConfigReady = computed(
     () => this._globalConfigService.localization() !== undefined,
@@ -190,23 +220,32 @@ export class DateTimePickerComponent implements AfterViewInit {
     if (!this.selectedTime() && this.isInitValOnTimeFocus) {
       this.isInitValOnTimeFocus = false;
 
-      let targetTime: string;
-      let targetDate: Date | null = null;
-
+      const now = new Date();
+      const inAnHour = new Date(now);
+      inAnHour.setHours(inAnHour.getHours() + 1, 0, 0, 0);
       const selDate = this.selectedDate();
-      if (selDate) {
-        if (this._dateService.isToday(selDate)) {
-          targetTime = getClockStringFromHours((new Date().getHours() + 1) % 24);
-        } else {
-          targetTime = DEFAULT_TIME;
-        }
-      } else {
-        // get current time +1h
-        targetTime = getClockStringFromHours((new Date().getHours() + 1) % 24);
-        targetDate = new Date();
-      }
+      // A picked cell already names a logical day. Shifting its local midnight
+      // by the day-start offset would count it as the previous day.
+      const targetTime =
+        selDate && getDbDateStr(selDate) !== this._dateService.todayStr()
+          ? DEFAULT_TIME
+          : inAnHour.toTimeString().slice(0, 5);
 
-      if (targetDate) {
+      if (!selDate) {
+        let targetDate = now;
+        if (this.isLogicalDay()) {
+          targetDate = inAnHour;
+          // Invert the host's calendar-day shift using the local clock, including
+          // half-hour DST transitions where the next full hour becomes 02:30.
+          const hourMinutes = inAnHour.getHours() * 60;
+          const clockMinutes = hourMinutes + inAnHour.getMinutes();
+          if (clockMinutes * 60_000 < this._dateService.getStartOfNextDayDiffMs()) {
+            targetDate.setDate(targetDate.getDate() - 1);
+          }
+        }
+        // mark as synced so the defaulted date doesn't pull the calendar back
+        // from the month the user is browsing (#10528)
+        this._lastSyncedDate = targetDate.getTime();
         this.dateSelected.emit(targetDate);
       }
       this.timeChanged.emit(targetTime);
@@ -218,7 +257,14 @@ export class DateTimePickerComponent implements AfterViewInit {
   }
 
   onTimeInputClick(ev: PointerEvent): void {
-    if (!this._isElectron || ev.pointerType !== 'touch') {
+    // Electron touch (#8986) and the Android WebView (#9956) both focus the
+    // native time input without ever opening a picker or raising the IME, so
+    // the value is unreachable until we ask for the picker ourselves. Measured
+    // on Android 16 / WebView 149: a tap on <input type="time"> leaves
+    // mInputShown=false while a text input right next to it raises the
+    // keyboard, and showPicker() opens the native clock dialog. Mobile
+    // browsers open their own picker on tap, so they keep the default.
+    if ((!this._isElectron && !this._isAndroidWebView) || ev.pointerType !== 'touch') {
       return;
     }
 
@@ -243,6 +289,9 @@ export class DateTimePickerComponent implements AfterViewInit {
 
   onTimeKeyDown(ev: KeyboardEvent): void {
     if (ev.key === 'Enter') {
+      // Enter in the open list picks an option; the overlay applies it after
+      // this handler, so submitting here would save the previous time.
+      if (this._timepicker()?.isOpen()) return;
       this.isShowEnterMsg = true;
       if (this._timeCheckVal === this.selectedTime()) {
         this.enterSubmit.emit();
@@ -261,10 +310,7 @@ export class DateTimePickerComponent implements AfterViewInit {
     this._timeCheckVal = null;
   }
 
-  quickAccessBtnClick(
-    ev: MouseEvent,
-    val: 'today' | 'tomorrow' | 'nextWeek' | 'nextMonth',
-  ): void {
+  quickAccessBtnClick(ev: MouseEvent, val: QuickAccessId): void {
     ev.preventDefault();
     this.quickAccessClick.emit(val);
   }

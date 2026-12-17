@@ -23,8 +23,8 @@ import { ReminderService } from '../../reminder/reminder.service';
 import { distinctUntilChanged, first, map, switchMap, takeWhile } from 'rxjs/operators';
 import { T } from '../../../t.const';
 import { standardListAnimation } from '../../../ui/animations/standard-list.ani';
-import { getTomorrow } from '../../../util/get-tomorrow';
 import { ProjectService } from '../../project/project.service';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { DialogScheduleTaskComponent } from '../../planner/dialog-schedule-task/dialog-schedule-task.component';
 import { MatIcon } from '@angular/material/icon';
 import { MatButton, MatIconButton } from '@angular/material/button';
@@ -35,17 +35,24 @@ import { AsyncPipe, NgTemplateOutlet } from '@angular/common';
 import { LocaleDatePipe } from 'src/app/ui/pipes/locale-date.pipe';
 import { LocalDateStrPipe } from 'src/app/ui/pipes/local-date-str.pipe';
 import { TranslatePipe } from '@ngx-translate/core';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { TagListComponent } from '../../tag/tag-list/tag-list.component';
 import { Store } from '@ngrx/store';
 import { TaskSharedActions } from '../../../root-store/meta/task-shared.actions';
 import { PlannerActions } from '../../planner/store/planner.actions';
 import { getDbDateStr } from '../../../util/get-db-date-str';
+import { getLogicalDayOfTimestamp } from '../../task-repeat-cfg/store/get-repeat-due-with-time.util';
 import { selectTodayTaskIds } from '../../work-context/store/work-context.selectors';
 import { DateService } from '../../../core/date/date.service';
 import { MatTooltip } from '@angular/material/tooltip';
 import { GlobalConfigService } from '../../config/global-config.service';
 import { DialogConfirmComponent } from '../../../ui/dialog-confirm/dialog-confirm.component';
+import {
+  getTaskDeleteConfirmData,
+  isTaskDeleteConfirmRequired,
+} from '../util/get-task-delete-confirm';
 import { DateTimeFormatService } from '../../../core/date-time-format/date-time-format.service';
+import { IssueSyncStateService } from '../../issue/two-way-sync/issue-sync-state.service';
 
 const MINUTES_TO_MILLISECONDS = 1000 * 60;
 
@@ -101,6 +108,7 @@ export class DialogViewTaskRemindersComponent implements OnDestroy {
   private _reminderService = inject(ReminderService);
   private _dateService = inject(DateService);
   private _globalConfigService = inject(GlobalConfigService);
+  private readonly _issueSyncState = inject(IssueSyncStateService);
   private _elementRef = inject(ElementRef);
   private _dateTimeFormatService = inject(DateTimeFormatService);
   data = inject<{
@@ -359,7 +367,7 @@ export class DialogViewTaskRemindersComponent implements OnDestroy {
     this._store.dispatch(
       PlannerActions.planTaskForDay({
         task,
-        day: getDbDateStr(getTomorrow()),
+        day: getDbDateStr(this._dateService.getLogicalTomorrowMs()),
         isShowSnack: true,
       }),
     );
@@ -399,15 +407,12 @@ export class DialogViewTaskRemindersComponent implements OnDestroy {
     }
     const isConfirmBeforeDelete =
       this._globalConfigService.cfg()?.tasks?.isConfirmBeforeDelete ?? true;
-    if (isConfirmBeforeDelete) {
+    const isNoLongerListed = this._issueSyncState.isMissing(task.id);
+    if (isTaskDeleteConfirmRequired(task, isConfirmBeforeDelete, isNoLongerListed)) {
       this._subs.add(
         this._matDialog
           .open(DialogConfirmComponent, {
-            data: {
-              okTxt: T.F.TASK.D_CONFIRM_DELETE.OK,
-              message: T.F.TASK.D_CONFIRM_DELETE.MSG,
-              translateParams: { title: task.title },
-            },
+            data: getTaskDeleteConfirmData(task, undefined, isNoLongerListed),
           })
           .afterClosed()
           .subscribe((isConfirm) => {
@@ -428,9 +433,9 @@ export class DialogViewTaskRemindersComponent implements OnDestroy {
     this._subs.add(
       this._taskService.getByIdWithSubTaskData$(task.id).subscribe((taskWithSubTasks) => {
         // The task may have vanished from the store between confirm and resolve
-        // (e.g. synced away); a stale snapshot has no id, so skip — the store
-        // reconcile sub already handles closing the dialog in that case.
-        if (!taskWithSubTasks?.id) {
+        // (e.g. synced away), so skip — the store reconcile sub already handles
+        // closing the dialog in that case.
+        if (!taskWithSubTasks) {
           return;
         }
         this._taskService.remove(taskWithSubTasks);
@@ -445,6 +450,22 @@ export class DialogViewTaskRemindersComponent implements OnDestroy {
 
   hasScheduleTasks(tasks: TaskWithReminderData[]): boolean {
     return tasks.some((t) => !t.isDeadlineReminder);
+  }
+
+  isEarlyScheduleReminder(task: TaskWithReminderData): boolean {
+    if (task.isDeadlineReminder) return false;
+    const day =
+      typeof task.dueWithTime === 'number'
+        ? getLogicalDayOfTimestamp(
+            task.dueWithTime,
+            this._dateService.getStartOfNextDayDiffMs(),
+          )
+        : task.dueDay;
+    return !!day && day > this._dateService.todayStr();
+  }
+
+  hasOnlyEarlyScheduleReminders(tasks: TaskWithReminderData[]): boolean {
+    return tasks.length > 0 && tasks.every((task) => this.isEarlyScheduleReminder(task));
   }
 
   shouldShowDeadlineScheduleHint(task: TaskWithReminderData): boolean {

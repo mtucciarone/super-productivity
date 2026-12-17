@@ -160,6 +160,13 @@
       }
     }
 
+    // Inline in the button label, so center it on the text instead of letting
+    // its icon baseline push the label down
+    task-priority-indicator {
+      margin-right: var(--s-half);
+      vertical-align: middle;
+    }
+
     &:hover,
     &:focus-visible {
       --mat-button-text-label-text-color: var(--text-color-most-intense);
@@ -234,7 +241,7 @@
           }
 
           mat-icon {
-            color: var(--color-accent);
+            color: var(--c-accent);
           }
         }
 

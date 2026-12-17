@@ -31,8 +31,10 @@ import { isDraggableSE } from '../map-schedule-data/is-schedule-types-type';
 import { MatDialog } from '@angular/material/dialog';
 import { DialogEditTaskRepeatCfgComponent } from '../../task-repeat-cfg/dialog-edit-task-repeat-cfg/dialog-edit-task-repeat-cfg.component';
 import { TaskRepeatCfg } from '../../task-repeat-cfg/task-repeat-cfg.model';
-import { TranslateModule, TranslateService } from '@ngx-translate/core';
+import { TranslateService, TranslatePipe } from '@ngx-translate/core';
 import { T } from '../../../t.const';
+import { DateService } from '../../../core/date/date.service';
+import { isRepeatPreviewSeparable } from '../../task-repeat-cfg/is-repeat-preview-separable.util';
 import { TaskCopy } from '../../tasks/task.model';
 import { selectTaskByIdWithSubTaskData } from '../../tasks/store/task.selectors';
 import { TaskSharedActions } from '../../../root-store/meta/task-shared.actions';
@@ -42,14 +44,24 @@ import { TaskContextMenuComponent } from '../../tasks/task-context-menu/task-con
 import { DateTimeFormatService } from '../../../core/date-time-format/date-time-format.service';
 import { FH } from '../schedule.const';
 import { CalendarEventActionsService } from '../../calendar-integration/calendar-event-actions.service';
+import { isTouchActive } from '../../../util/input-intent';
+import { isLinkTarget } from '../../../util/dom-element';
 
 const FIVE_MINUTES_IN_MS = 5 * 60 * 1000;
+
+const REPEAT_PROJECTION_TYPES: ReadonlySet<SVEType> = new Set([
+  SVEType.RepeatProjection,
+  SVEType.RepeatProjectionSplit,
+  SVEType.ScheduledRepeatProjection,
+  SVEType.RepeatProjectionSplitContinued,
+  SVEType.RepeatProjectionSplitContinuedLast,
+]);
 
 @Component({
   selector: 'schedule-event',
   imports: [
     MatIcon,
-    TranslateModule,
+    TranslatePipe,
     TaskContextMenuComponent,
     RenderLinksPipe,
     MatMenu,
@@ -71,6 +83,10 @@ const FIVE_MINUTES_IN_MS = 5 * 60 * 1000;
     '[style.height]': '_resizeHeight()',
     '(click)': 'clickHandler($event)',
     '(contextmenu)': 'onContextMenu($event)',
+    '(touchstart)': 'onTouchStart()',
+    '(touchend)': 'onTouchEnd($event)',
+    '(touchcancel)': 'onTouchCancel()',
+    '(cdkDragStarted)': 'onDragStarted()',
   },
   /* eslint-enable @typescript-eslint/naming-convention */
   hostDirectives: [
@@ -87,6 +103,7 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
   private _matDialog = inject(MatDialog);
   private _dateTimeFormatService = inject(DateTimeFormatService);
   private _translateService = inject(TranslateService);
+  private _dateService = inject(DateService);
   private _taskService = inject(TaskService);
   private _calEventActions = inject(CalendarEventActionsService);
   private _ngZone = inject(NgZone);
@@ -158,8 +175,28 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     );
   });
 
+  // Read from the event itself, not startHours: a block continued past
+  // midnight starts at the top of the day but the meeting began the day before.
+  // Locale format (AM/PM, separators) like the drag label and shortTime pipe:
+  // month chips have no grid to tell 7:00 AM from PM.
+  readonly calEventStartStr = computed<string | null>(() => {
+    const evt = this.se();
+    // The drag preview shows its own live time badge.
+    if (evt.type !== SVEType.CalendarEvent || this.isDragPreview()) {
+      return null;
+    }
+    const start = (evt.data as ScheduleFromCalendarEvent).start;
+    return typeof start === 'number'
+      ? this._dateTimeFormatService.formatTime(start)
+      : null;
+  });
+
   readonly beyondBudgetTooltip = this._translateService.instant(
     T.F.SCHEDULE.EXCESS_TASK_TOOLTIP,
+  );
+
+  readonly repeatPreviewHint = this._translateService.instant(
+    T.F.TASK_REPEAT.PREVIEW_HINT,
   );
 
   readonly hoverTitle = computed(() => {
@@ -186,6 +223,17 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     }
     if (evt.isBeyondBudget) {
       result += `  ${this.beyondBudgetTooltip}`;
+    }
+    // A preview can't be dragged, so point to the way out where there is one.
+    if (
+      REPEAT_PROJECTION_TYPES.has(evt.type) &&
+      isRepeatPreviewSeparable(
+        evt.data as TaskRepeatCfg,
+        evt.sourceOccurrenceDate ?? evt.plannedForDay,
+        this._dateService.todayStr(),
+      )
+    ) {
+      result += `  ${this.repeatPreviewHint}`;
     }
     return result;
   });
@@ -278,6 +326,7 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
       cancelAnimationFrame(this._measureRafId);
     }
     this._resizeObserver?.disconnect();
+    this._endResizeGesture?.();
   }
 
   private _scheduleTitleLineClampUpdate(): void {
@@ -302,7 +351,9 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     const lineHeight = parseFloat(styles.lineHeight);
     const paddingTop = parseFloat(styles.paddingTop);
     const paddingBottom = parseFloat(styles.paddingBottom);
-    const availableTitleHeight = hostEl.clientHeight - paddingTop - paddingBottom;
+    // offsetTop: in a narrow event the title sits below the icon, not at the top
+    const availableTitleHeight =
+      hostEl.clientHeight - titleEl.offsetTop - paddingTop - paddingBottom;
     const lineClamp = Math.max(1, Math.floor(availableTitleHeight / lineHeight));
 
     if (Number.isFinite(lineClamp) && lineClamp !== this._titleLineClamp()) {
@@ -337,14 +388,11 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     return isDraggableSE(evt) ? T_ID_PREFIX + (evt.data as any).id : '';
   });
 
+  // Only exceptions get an icon: pinned to a time, repeating, external or a
+  // break. Auto-placed blocks stay bare; their column already says the day,
+  // and the icon cost title width in narrow columns.
   readonly icoType = computed<
-    | 'REPEAT'
-    | 'FLOW'
-    | 'SCHEDULED_TASK'
-    | 'PLANNED_FOR_DAY'
-    | 'CAL_PROJECTION'
-    | 'SPLIT_CONTINUE'
-    | 'LUNCH_BREAK'
+    'REPEAT' | 'SCHEDULED_TASK' | 'CAL_PROJECTION' | 'LUNCH_BREAK' | null
   >(() => {
     const evt = this.se();
     switch (evt.type) {
@@ -352,12 +400,6 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
       case SVEType.RepeatProjection:
       case SVEType.RepeatProjectionSplit:
         return 'REPEAT';
-      case SVEType.TaskPlannedForDay:
-      case SVEType.SplitTaskPlannedForDay:
-        return 'PLANNED_FOR_DAY';
-      case SVEType.Task:
-      case SVEType.SplitTask:
-        return 'FLOW';
       case SVEType.CalendarEvent:
         return 'CAL_PROJECTION';
       case SVEType.ScheduledTask:
@@ -365,12 +407,11 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
       case SVEType.LunchBreak:
         return 'LUNCH_BREAK';
     }
-    return 'SPLIT_CONTINUE';
+    return null;
   });
 
   async clickHandler(event: MouseEvent): Promise<void> {
-    const target = event.target as HTMLElement | null;
-    if (target?.tagName === 'A' || target?.closest('a')) {
+    if (isLinkTarget(event.target)) {
       return; // Let link clicks propagate without opening the schedule event panel
     }
     // Prevent opening dialog when resizing or just finished resizing
@@ -384,13 +425,7 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     if (t) {
       // Use bottom panel on mobile, sidebar on desktop
       this._taskService.setSelectedId(t.id);
-    } else if (
-      evt.type === SVEType.RepeatProjection ||
-      evt.type === SVEType.RepeatProjectionSplit ||
-      evt.type === SVEType.ScheduledRepeatProjection ||
-      evt.type === SVEType.RepeatProjectionSplitContinued ||
-      evt.type === SVEType.RepeatProjectionSplitContinuedLast
-    ) {
+    } else if (REPEAT_PROJECTION_TYPES.has(evt.type)) {
       const repeatCfg: TaskRepeatCfg = evt.data as TaskRepeatCfg;
       this._matDialog.open(DialogEditTaskRepeatCfgComponent, {
         data: {
@@ -455,14 +490,50 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     this._calEventActions.hideForever(evt.data as ScheduleFromCalendarEvent);
   }
 
-  onContextMenu(ev: MouseEvent | TouchEvent): void {
-    const t = this.task();
-    if (t) {
-      this.openContextMenu(ev);
+  // A touch long-press fires contextmenu with the finger still down, before CDK knows
+  // whether the press becomes a drag. The menu waits for the release and is dropped
+  // once the press turns into a drag (#11977).
+  private _touchGesture: 'none' | 'held' | 'menuPending' | 'dragged' = 'none';
+
+  onTouchStart(): void {
+    this._touchGesture = 'held';
+  }
+
+  onDragStarted(): void {
+    if (this._touchGesture !== 'none') {
+      this._touchGesture = 'dragged';
     }
   }
 
-  openContextMenu(event: TouchEvent | MouseEvent): void {
+  onTouchEnd(ev: TouchEvent): void {
+    const isMenuPending = this._touchGesture === 'menuPending';
+    this._touchGesture = 'none';
+    if (isMenuPending) {
+      // a click from this release would land on the new menu's backdrop and close it
+      ev.preventDefault();
+      this.openContextMenu();
+    }
+  }
+
+  onTouchCancel(): void {
+    this._touchGesture = 'none';
+  }
+
+  onContextMenu(ev: MouseEvent | TouchEvent): void {
+    if (!this.task()) {
+      return;
+    }
+    if (this._touchGesture !== 'none') {
+      ev.preventDefault();
+      if (this._touchGesture === 'held') {
+        this._touchGesture = 'menuPending';
+      }
+      return;
+    }
+    this.openContextMenu(ev);
+  }
+
+  openContextMenu(event?: TouchEvent | MouseEvent): void {
     this.taskContextMenu()?.open(event);
   }
 
@@ -478,7 +549,9 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
         delay(50),
       )
       .subscribe((task) => {
-        this._taskService.remove(task);
+        if (task) {
+          this._taskService.remove(task);
+        }
       });
   }
 
@@ -530,9 +603,20 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
   readonly _resizeHeight = signal('');
   private _startY = 0;
   private _startHeight = 0;
+  private _heightDelta = 0;
+  private _endResizeGesture: (() => void) | null = null;
 
   isResizable(): boolean {
     if (this.isResizeDisabled() || this.isDragPreview() || this.isMonthView()) {
+      return false;
+    }
+
+    // Not on touch. The handle is a 12px band along the bottom edge of every event —
+    // about 2mm on a phone, against a finger contact patch of 8-10mm. It cannot be hit
+    // on purpose, only by accident, which on a densely filled schedule turned every
+    // scroll swipe into a duration change (#9675). Estimates stay editable by tapping
+    // the event and using the task detail panel.
+    if (isTouchActive()) {
       return false;
     }
 
@@ -553,34 +637,37 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
     );
   }
 
-  onResizeStart(event: MouseEvent | TouchEvent): void {
+  onResizeStart(event: MouseEvent): void {
     if (!this.isResizable()) return;
 
+    // Keep the gesture away from the host's cdkDrag: the handle resizes, the body moves.
     event.stopPropagation();
     event.preventDefault();
 
-    this._isResizing.set(true);
-
-    const clientY = 'touches' in event ? event.touches[0].clientY : event.clientY;
-    this._startY = clientY;
+    this._endResizeGesture?.();
+    this._startY = event.clientY;
     this._startHeight = this._elRef.nativeElement.offsetHeight;
+    this._heightDelta = 0;
 
-    // Add event listeners for mouse/touch move and end
-    const moveHandler = (e: MouseEvent | TouchEvent): void => this._onResizeMove(e);
-    const endHandler = (): void => this._onResizeEnd(moveHandler, endHandler);
-
+    const moveHandler = (e: MouseEvent): void => this._onResizeMove(e);
+    const endHandler = (): void => this._onResizeEnd();
     document.addEventListener('mousemove', moveHandler);
     document.addEventListener('mouseup', endHandler);
-    document.addEventListener('touchmove', moveHandler);
-    document.addEventListener('touchend', endHandler);
+    this._endResizeGesture = () => {
+      document.removeEventListener('mousemove', moveHandler);
+      document.removeEventListener('mouseup', endHandler);
+      this._endResizeGesture = null;
+      this._isResizing.set(false);
+    };
+
+    this._isResizing.set(true);
   }
 
-  private _onResizeMove(event: MouseEvent | TouchEvent): void {
+  private _onResizeMove(event: MouseEvent): void {
     if (!this._isResizing()) return;
 
     event.preventDefault();
-    const clientY = 'touches' in event ? event.touches[0].clientY : event.clientY;
-    const deltaY = clientY - this._startY;
+    const deltaY = event.clientY - this._startY;
 
     // Calculate new height based on grid row height for snap-to-grid behavior
     const gridContainer = this._elRef.nativeElement.closest(
@@ -594,18 +681,20 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
       const newHeight = Math.max(rowHeight, this._startHeight + snappedDelta);
 
       // Update the element height temporarily for visual feedback
+      this._heightDelta = newHeight - this._startHeight;
       this._resizeHeight.set(newHeight + 'px');
     } else {
       // Fallback to original behavior
       const newHeight = Math.max(20, this._startHeight + deltaY);
+      this._heightDelta = newHeight - this._startHeight;
       this._resizeHeight.set(newHeight + 'px');
     }
   }
 
-  private _onResizeEnd(moveHandler: any, endHandler: any): void {
+  private _onResizeEnd(): void {
     if (!this._isResizing()) return;
 
-    this._isResizing.set(false);
+    this._endResizeGesture?.();
 
     // Set cooldown flag to prevent immediate click events
     this._justFinishedResizing.set(true);
@@ -613,19 +702,9 @@ export class ScheduleEventComponent implements AfterViewInit, OnDestroy {
       this._justFinishedResizing.set(false);
     }, 200); // 200ms cooldown
 
-    // Remove event listeners
-    document.removeEventListener('mousemove', moveHandler);
-    document.removeEventListener('mouseup', endHandler);
-    document.removeEventListener('touchmove', moveHandler);
-    document.removeEventListener('touchend', endHandler);
-
-    // Calculate new duration based on height change
-    const currentHeight = this._elRef.nativeElement.offsetHeight;
-    const heightDelta = currentHeight - this._startHeight;
-
     // Convert height change to time change (based on grid row height)
     // Each row represents a time slice (FH rows per hour)
-    const timeChangeInMs = this._calculateTimeFromHeightDelta(heightDelta);
+    const timeChangeInMs = this._calculateTimeFromHeightDelta(this._heightDelta);
 
     const t = this.task();
     if (t && Math.abs(timeChangeInMs) > 30000) {

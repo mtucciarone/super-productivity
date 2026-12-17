@@ -11,12 +11,20 @@ import {
   inject,
   input,
   OnDestroy,
+  Signal,
   signal,
   untracked,
   viewChild,
 } from '@angular/core';
 import { TaskService } from '../task.service';
-import { EMPTY, forkJoin, Subscription } from 'rxjs';
+import { TaskSchedulingService } from '../task-scheduling.service';
+import { TaskDuplicateService } from '../task-duplicate.service';
+import { VIEW_TASK_LIST } from '../view-task-list.token';
+import { TaskMultiSelectService } from '../task-multi-select.service';
+import { TaskMoveToProjectService } from '../task-move-to-project.service';
+import { isMultiSelectModifierEvent } from '../../../util/is-multi-select-modifier-event';
+import { Subscription } from 'rxjs';
+import { first } from 'rxjs/operators';
 import {
   HideSubTasksMode,
   SubmitTrigger,
@@ -34,8 +42,8 @@ import {
   ChecklistProgress,
   getChecklistProgress,
 } from '../../markdown-checklist/get-checklist-progress';
+import { getSubTaskProgress } from '../util/get-sub-task-progress';
 import { GlobalConfigService } from '../../config/global-config.service';
-import { concatMap, first, tap } from 'rxjs/operators';
 import { DoneToggleComponent } from '../../../ui/done-toggle/done-toggle.component';
 import { SwipeBlockComponent } from '../../../ui/swipe-block/swipe-block.component';
 import {
@@ -51,7 +59,7 @@ import { TaskAttachmentService } from '../task-attachment/task-attachment.servic
 import { DialogEditTaskAttachmentComponent } from '../task-attachment/dialog-edit-attachment/dialog-edit-task-attachment.component';
 import { ProjectService } from '../../project/project.service';
 import { Project } from '../../project/project.model';
-import { _MISSING_PROJECT_, DEFAULT_PROJECT_ICON } from '../../project/project.const';
+import { DEFAULT_PROJECT_ICON } from '../../project/project.const';
 import { T } from '../../../t.const';
 import {
   MatMenu,
@@ -61,11 +69,9 @@ import {
 } from '@angular/material/menu';
 import { WorkContextService } from '../../work-context/work-context.service';
 import { throttle } from '../../../util/decorators';
-import { TaskRepeatCfgService } from '../../task-repeat-cfg/task-repeat-cfg.service';
 import { DialogConfirmComponent } from '../../../ui/dialog-confirm/dialog-confirm.component';
 import { openFullscreenMarkdownDialog } from '../../../ui/dialog-fullscreen-markdown/open-fullscreen-markdown-dialog';
 import { Location } from '@angular/common';
-import { Update } from '@ngrx/entity';
 import { DateAdapter } from '@angular/material/core';
 import { getDbDateStr, isDBDateStr } from '../../../util/get-db-date-str';
 import { combineDateAndTime } from '../../../util/combine-date-and-time';
@@ -80,20 +86,25 @@ import {
   KeyboardConfig,
   keyboardConfigOrEmpty,
 } from '@sp/keyboard-config';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { DialogScheduleTaskComponent } from '../../planner/dialog-schedule-task/dialog-schedule-task.component';
 import { PlannerActions } from '../../planner/store/planner.actions';
 import { PlannerService } from '../../planner/planner.service';
 import { DialogDeadlineComponent } from '../dialog-deadline/dialog-deadline.component';
 import { isDeadlineOverdue as isDeadlineOverdueFn } from '../util/is-deadline-overdue';
-import { isTaskOverdue } from '../util/is-task-overdue';
 import { isDeadlineApproaching as isDeadlineApproachingFn } from '../util/is-deadline-approaching';
 import { TaskContextMenuComponent } from '../task-context-menu/task-context-menu.component';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ICAL_TYPE, PLAINSPACE_TYPE } from '../../issue/issue.const';
+import {
+  getTaskDeleteConfirmData,
+  isTaskDeleteConfirmRequired,
+} from '../util/get-task-delete-confirm';
 import { TaskTitleComponent } from '../../../ui/task-title/task-title.component';
 import { MatIcon } from '@angular/material/icon';
 import { MatIconButton, MatMiniFabButton } from '@angular/material/button';
 import { TaskHoverControlsComponent } from './task-hover-controls/task-hover-controls.component';
+import { TaskPriorityIndicatorComponent } from '../task-priority-indicator/task-priority-indicator.component';
 import { ProgressBarComponent } from '../../../ui/progress-bar/progress-bar.component';
 import { TaskListComponent } from '../task-list/task-list.component';
 import { MsToStringPipe } from '../../../ui/duration/ms-to-string.pipe';
@@ -102,14 +113,15 @@ import { LocalDateStrPipe } from '../../../ui/pipes/local-date-str.pipe';
 import { LocaleDatePipe } from '../../../ui/pipes/locale-date.pipe';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { SubTaskTotalTimeSpentPipe } from '../pipes/sub-task-total-time-spent.pipe';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { TagListComponent } from '../../tag/tag-list/tag-list.component';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { TagToggleMenuListComponent } from '../../tag/tag-toggle-menu-list/tag-toggle-menu-list.component';
 import { Store } from '@ngrx/store';
 import { TaskSharedActions } from '../../../root-store/meta/task-shared.actions';
 import { environment } from '../../../../environments/environment';
 import { TODAY_TAG } from '../../tag/tag.const';
 import { GlobalTrackingIntervalService } from '../../../core/global-tracking-interval/global-tracking-interval.service';
-import { TaskLog } from '../../../core/log';
 import { LayoutService } from '../../../core-ui/layout/layout.service';
 import { TaskFocusService } from '../task-focus.service';
 import { MatTooltip } from '@angular/material/tooltip';
@@ -123,6 +135,19 @@ import {
 } from '../add-subtask-input/add-subtask-input.component';
 import { AddSubtaskInputService } from '../add-subtask-input/add-subtask-input.service';
 import { getSubTaskTimeLeftForDisplay } from '../util/get-sub-task-time-left-for-display';
+import {
+  getScheduledDateColor,
+  readClockUntilDue,
+} from '../util/get-scheduled-date-color';
+import { isWontDoTask } from '../util/is-wont-do-task';
+import { IssueSyncStateService } from '../../issue/two-way-sync/issue-sync-state.service';
+
+// Outside a view: tag-list hides the open context's tag, as before.
+const NO_VIEW_TAGS_TO_HIDE = signal<string[] | undefined>(undefined).asReadonly();
+
+const isInteractiveTarget = (target: EventTarget | null): boolean =>
+  target instanceof Element &&
+  !!target.closest('a, button, textarea, input, select, [contenteditable="true"]');
 
 @Component({
   selector: 'task',
@@ -138,10 +163,14 @@ import { getSubTaskTimeLeftForDisplay } from '../util/get-sub-task-time-left-for
     '[class.isDone]': 'task().isDone',
     '[class.isCurrent]': 'isCurrent()',
     '[class.isSelected]': 'isSelected()',
+    '[class.isMultiSelected]': 'isMultiSelected()',
+    '[class.isTouchSelectionMode]': 'isTouchSelectionMode()',
     '[class.hasNoSubTasks]': 'task().subTaskIds.length === 0',
     '[class.isDragReady]': 'isDragReady()',
     '[class.isOverdue]': 'isOverdue()',
     '(contextmenu)': 'onHostContextMenu($event)',
+    '(mousedown)': 'onHostMouseDown($event)',
+    '(click)': 'onHostClick($event)',
   },
   imports: [
     MatIcon,
@@ -149,6 +178,7 @@ import { getSubTaskTimeLeftForDisplay } from '../util/get-sub-task-time-left-for
     MatIconButton,
     TaskTitleComponent,
     TaskHoverControlsComponent,
+    TaskPriorityIndicatorComponent,
     ProgressBarComponent,
     MatMiniFabButton,
     forwardRef(() => TaskListComponent),
@@ -172,7 +202,8 @@ import { getSubTaskTimeLeftForDisplay } from '../util/get-sub-task-time-left-for
 })
 export class TaskComponent implements OnDestroy, AfterViewInit {
   private readonly _taskService = inject(TaskService);
-  private readonly _taskRepeatCfgService = inject(TaskRepeatCfgService);
+  private readonly _taskSchedulingService = inject(TaskSchedulingService);
+  private readonly _taskDuplicateService = inject(TaskDuplicateService);
   private readonly _matDialog = inject(MatDialog);
   private readonly _location = inject(Location);
   private readonly _configService = inject(GlobalConfigService);
@@ -190,6 +221,9 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
   private readonly _datePipe = inject(LocaleDatePipe);
   private readonly _plannerService = inject(PlannerService);
   private readonly _addSubtaskInputService = inject(AddSubtaskInputService);
+  private readonly _multiSelect = inject(TaskMultiSelectService);
+  private readonly _taskMoveToProjectService = inject(TaskMoveToProjectService);
+  private readonly _issueSyncState = inject(IssueSyncStateService);
 
   readonly workContextService = inject(WorkContextService);
   readonly layoutService = inject(LayoutService);
@@ -203,7 +237,13 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
 
   // Use shared signals from services to avoid creating 600+ subscriptions on initial render
   isCurrent = computed(() => this._taskService.currentTaskId() === this.task().id);
+  isWontDo = computed(() => isWontDoTask(this.task()));
   isSelected = computed(() => this._taskService.selectedTaskId() === this.task().id);
+  // Part of the transient multi-selection (modifier click, Shift+Arrow, X,
+  // Ctrl/Cmd+A, touch tap in selection mode).
+  // One O(1) Set lookup per row per selection change; see TaskMultiSelectService.
+  isMultiSelected = computed(() => this._multiSelect.selectedIds().has(this.task().id));
+  isTouchSelectionMode = this._multiSelect.isTouchSelectionMode;
   isShowCloseButton = computed(() => {
     // Only show close button when task is selected AND not on mobile (bottom panel)
     return this.isSelected() && !this.layoutService.isXs();
@@ -240,7 +280,16 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     return 'chat';
   });
 
-  isTodayListActive = computed(() => this.workContextService.isTodayListSignal());
+  // In a view (`VIEW_TASK_LIST`), the active context is a stale leftover from
+  // the last list opened: rows then act as in any non-Today list.
+  private readonly _viewTaskList = inject(VIEW_TASK_LIST, { optional: true });
+  readonly isInView = !!this._viewTaskList;
+  // The host's signal itself: no extra computed per row (hot path).
+  readonly viewTagsToHide: Signal<string[] | undefined> =
+    this._viewTaskList?.tagsToHide ?? NO_VIEW_TAGS_TO_HIDE;
+  isTodayListActive = computed(
+    () => !this._viewTaskList && this.workContextService.isTodayListSignal(),
+  );
   taskIdWithPrefix = computed(() => 't-' + this.task().id);
   isRepeatTaskCreatedToday = computed(
     () => !!(this.task().repeatCfgId && this._dateService.isToday(this.task().created)),
@@ -270,6 +319,25 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     return (
       (t.dueWithTime && this._dateService.isToday(t.dueWithTime)) ||
       (t.dueDay && t.dueDay === todayStr)
+    );
+  });
+  scheduledDateColor = computed(() => {
+    const task = this.task();
+    if (task.isDone || this.isCurrent() || (!task.dueDay && !task.dueWithTime)) {
+      return '';
+    }
+    return getScheduledDateColor(
+      task,
+      this.globalTrackingIntervalService.todayDateStr(),
+      this._dateService.getStartOfNextDayDiffMs(),
+      // Only timed tasks not yet due depend on the clock, with no per-row subscription.
+      task.dueWithTime
+        ? readClockUntilDue(
+            this.globalTrackingIntervalService.clockTimestamp,
+            this.globalTrackingIntervalService.clockMinute,
+            task.dueWithTime,
+          )
+        : 0,
     );
   });
   hasTimeConflict = computed(() => {
@@ -305,6 +373,14 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
   checklistProgress = computed<ChecklistProgress | null>(() =>
     getChecklistProgress(this.task().notes),
   );
+
+  // Done/total badge on the toggle while sub tasks are collapsed (null = not shown). #7057
+  subTaskProgress = computed<ChecklistProgress | null>(() => {
+    const t = this.task();
+    return t._hideSubTasksMode === HideSubTasksMode.HideAll
+      ? getSubTaskProgress(t.subTasks)
+      : null;
+  });
 
   isShowRemoveFromToday = computed(() => {
     return (
@@ -453,10 +529,88 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     if (ev.target instanceof Element && ev.target.closest('.show-additional-info-btn')) {
       return;
     }
+    // While a multi-selection exists, focus moves are selection mechanics
+    // (Ctrl+click focuses the row); don't re-target an open detail panel.
+    if (this._multiSelect.isSelecting()) {
+      return;
+    }
     const selectedTaskId = this._taskService.selectedTaskId();
     if (selectedTaskId && selectedTaskId !== this.task().id) {
       this._taskService.setSelectedId(this.task().id);
     }
+  }
+
+  /**
+   * Multi-select mouse handling. A plain primary click anywhere on the row
+   * selects "this one only" (file-manager standard) by clearing the set; the
+   * modifier variants are handled on `click` in onHostClick. Shift+mousedown
+   * also suppresses native text selection.
+   */
+  onHostMouseDown(ev: MouseEvent): void {
+    if (ev.button !== 0 || !this._isInnermostTaskFor(ev.target)) {
+      return;
+    }
+    if (isInteractiveTarget(ev.target)) {
+      // Text selection / caret placement inside the title or subtask input.
+      return;
+    }
+    if (ev.shiftKey) {
+      ev.preventDefault();
+    }
+    if (
+      !isMultiSelectModifierEvent(ev) &&
+      this._multiSelect.isActive() &&
+      !this._multiSelect.isTouchSelectionMode() &&
+      !(
+        this._multiSelect.has(this.task().id) &&
+        !this.task().parentId &&
+        this._multiSelect.count() > 1
+      )
+    ) {
+      this._multiSelect.clear();
+    }
+  }
+
+  /**
+   * Ctrl/Cmd+click toggles this row in the multi-selection, Shift+click selects
+   * the range from the anchor; in touch selection mode a plain tap toggles.
+   * Child handlers (title, done toggle, estimate) bail on modifier clicks so the
+   * event reaches the host by bubbling, and the title has pointer-events off
+   * on touch; real controls (links, buttons, inputs) keep their own behaviour.
+   */
+  onHostClick(ev: MouseEvent): void {
+    if (!this._isInnermostTaskFor(ev.target) || isInteractiveTarget(ev.target)) {
+      return;
+    }
+    const isModifierClick = isMultiSelectModifierEvent(ev);
+    // Defer clearing a selected parent until click so CDK can start a group drag.
+    if (!isModifierClick && !this._multiSelect.isTouchSelectionMode())
+      this._multiSelect.clear();
+    const isTouchTap = !isModifierClick && this._multiSelect.isTouchSelectionMode();
+    if (
+      (!isModifierClick && !isTouchTap) ||
+      // Detail-panel copies are never part of the selection.
+      this._elementRef.nativeElement.closest('task-detail-panel')
+    ) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    const id = this.task().id;
+    if (isTouchTap) {
+      this._multiSelect.toggle(id);
+      return;
+    }
+    if (this._taskService.selectedTaskId()) {
+      // The detail panel is single-task UI; close it on the first modifier click.
+      this._taskService.setSelectedId(null);
+    }
+    if (ev.shiftKey) {
+      this._multiSelect.selectRange(id, ev.ctrlKey || ev.metaKey);
+    } else {
+      this._multiSelect.toggle(id);
+    }
+    this.focusSelf();
   }
 
   @HostListener('focusout', ['$event']) onBlur(ev: FocusEvent): void {
@@ -546,6 +700,15 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
   }
 
   ngOnDestroy(): void {
+    if (this._taskFocusService.lastFocusedTaskComponent() === this) {
+      this._taskFocusService.lastFocusedTaskComponent.set(null);
+    }
+    // Possibly no longer rendered (checked after the DOM settles, since rows
+    // re-mount when they change lists and the detail panel renders copies).
+    this._multiSelect.removeWhenUnrendered(
+      this.task().id,
+      this._elementRef.nativeElement,
+    );
     window.clearTimeout(this._doubleClickTimeout);
     window.clearTimeout(this._dragReadyTimeout);
     window.clearTimeout(this._doneAnimationTimeout);
@@ -604,13 +767,17 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     const day = getDbDateStr(dayDate);
     const task = this.task();
     if (task.dueWithTime) {
-      const newDate = combineDateAndTime(dayDate, new Date(task.dueWithTime));
+      const newDate = combineDateAndTime(
+        dayDate,
+        new Date(task.dueWithTime),
+        this._dateService.getStartOfNextDayDiffMs(),
+      );
       const remindCfg = task.reminderId
         ? millisecondsDiffToRemindOption(task.dueWithTime, task.remindAt)
         : (this._configService.cfg()?.reminder.defaultTaskRemindOption ??
           DEFAULT_GLOBAL_CONFIG.reminder.defaultTaskRemindOption!);
 
-      this._taskService.scheduleTask(task, newDate.getTime(), remindCfg, false);
+      this._taskSchedulingService.scheduleTask(task, newDate.getTime(), remindCfg, false);
       this._snackService.open({
         type: 'SUCCESS',
         msg: T.F.PLANNER.S.TASK_PLANNED_FOR,
@@ -636,6 +803,7 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
 
   async editTaskRepeatCfg(): Promise<void> {
     const { DialogEditTaskRepeatCfgComponent } =
+      // eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
       await import('../../task-repeat-cfg/dialog-edit-task-repeat-cfg/dialog-edit-task-repeat-cfg.component');
     this._matDialog
       .open(DialogEditTaskRepeatCfgComponent, {
@@ -657,14 +825,17 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     const isConfirmBeforeTaskDelete =
       this._configService.cfg()?.tasks?.isConfirmBeforeDelete ?? true;
 
-    if (isConfirmBeforeTaskDelete) {
+    const isNoLongerListed = this._issueSyncState.isMissing(this.task().id);
+    if (
+      isTaskDeleteConfirmRequired(
+        this.task(),
+        isConfirmBeforeTaskDelete,
+        isNoLongerListed,
+      )
+    ) {
       this._matDialog
         .open(DialogConfirmComponent, {
-          data: {
-            okTxt: T.F.TASK.D_CONFIRM_DELETE.OK,
-            message: T.F.TASK.D_CONFIRM_DELETE.MSG,
-            translateParams: { title: this.task().title },
-          },
+          data: getTaskDeleteConfirmData(this.task(), undefined, isNoLongerListed),
         })
         .afterClosed()
         .pipe(takeUntilDestroyed(this._destroyRef))
@@ -710,41 +881,68 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     move: (id: string, parentId: string | undefined, isBacklog: boolean) => void,
   ): void {
     const t = this.task();
-    // Top-level done tasks in the main list are ordered by completion date, so
-    // a manual reorder can't take effect — skip it to avoid emitting a spurious
-    // taskIds-reorder op that would sync to other devices. Done subtasks and
-    // backlog tasks are not auto-sorted, so they stay reorderable.
-    if (t.isDone && !t.parentId && !this.isBacklog()) {
+    const isInSubTaskList = this.isInSubTaskList();
+    // Done tasks in the main list are ordered by completion date, so a manual
+    // reorder can't take effect — skip it to avoid emitting a spurious
+    // taskIds-reorder op that would sync to other devices. Done subtasks under
+    // their parent and backlog tasks are not auto-sorted, so they stay
+    // reorderable.
+    if (t.isDone && !isInSubTaskList && !this.isBacklog()) {
       return;
     }
-    move(t.id, t.parentId, this.isBacklog());
+    // A subtask shown on its own (e.g. in Today without its parent) moves within
+    // the list it's shown in, not among its hidden siblings.
+    move(t.id, isInSubTaskList ? t.parentId : undefined, this.isBacklog());
     // timeout required to let changes take place
     setTimeout(() => this.focusSelf());
     setTimeout(() => this.focusSelf(), 10);
   }
 
   moveTaskUp(): void {
+    if (this._moveViewRow('up')) return;
     this._moveAndRefocus((id, parentId, isBacklog) =>
       this._taskService.moveUp(id, parentId, isBacklog),
     );
   }
 
   moveTaskDown(): void {
+    if (this._moveViewRow('down')) return;
     this._moveAndRefocus((id, parentId, isBacklog) =>
       this._taskService.moveDown(id, parentId, isBacklog),
     );
   }
 
   moveTaskToTop(): void {
+    if (this._moveViewRow('top')) return;
     this._moveAndRefocus((id, parentId, isBacklog) =>
       this._taskService.moveToTop(id, parentId, isBacklog),
     );
   }
 
   moveTaskToBottom(): void {
+    if (this._moveViewRow('bottom')) return;
     this._moveAndRefocus((id, parentId, isBacklog) =>
       this._taskService.moveToBottom(id, parentId, isBacklog),
     );
+  }
+
+  /**
+   * A view's own rows (subtasks shown on their own included) are ordered by
+   * the view, never by the stale active context. Nested subtasks keep their
+   * normal order within the parent.
+   */
+  private _moveViewRow(to: 'up' | 'down' | 'top' | 'bottom'): boolean {
+    const id = this.task().id;
+    if (!this._viewTaskList?.isRow(id)) {
+      return false;
+    }
+    // A row that moved into another section is leaving: the target section
+    // focuses its new row instead.
+    if (!this._viewTaskList.moveRow(id, to)) {
+      setTimeout(() => this.focusSelf());
+      setTimeout(() => this.focusSelf(), 10);
+    }
+    return true;
   }
 
   handleArrowUp(): void {
@@ -812,18 +1010,34 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
 
   moveToBacklogWithFocus(): void {
     const t = this.task();
-    if (t.projectId && !t.parentId) {
-      this.focusPrevious(true);
-      this.moveToBacklog();
+    // A view has no backlog of its own (and the active context is stale there).
+    if (!t.projectId || t.parentId || this._viewTaskList) {
+      return;
     }
-  }
-
-  moveToTodayWithFocus(): void {
-    const t = this.task();
-    if (t.projectId) {
-      this.focusNext(true, true);
-      this.moveToToday();
-    }
+    // Gated on the ACTIVE context, like the context menu's move-to-backlog item
+    // (task-context-menu-inner.component.ts). Today and tag views have no backlog
+    // of their own, so the menu offers nothing there and the shortcut now matches.
+    //
+    // What this is NOT: the task does not vanish from Today when moved. Since
+    // #8592 the move is position-only and Today membership comes from
+    // dueDay/dueWithTime, so pressing the key from Today used to shuffle the
+    // task inside its project's lists with no visible effect in the view the
+    // user was looking at — plus a focus jump. That invisible half-action is
+    // what #9374 reported; making it a no-op is the answer, and reaching the
+    // backlog stays a project-view operation (#9563's position-vs-schedule rule).
+    //
+    // Subscribed on keypress rather than per instance: this component renders once
+    // per task in long lists. shareReplay(1) makes the emission synchronous, and
+    // first() completes it, so there is nothing to clean up.
+    this.workContextService.activeWorkContext$
+      .pipe(first())
+      .subscribe(({ isEnableBacklog }) => {
+        if (!isEnableBacklog) {
+          return;
+        }
+        this.focusPrevious(true);
+        this.moveToBacklog();
+      });
   }
 
   openProjectMenu(): void {
@@ -917,6 +1131,13 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     });
   }
 
+  onTimeWrapperClick(ev: MouseEvent): void {
+    if (isMultiSelectModifierEvent(ev) || this._multiSelect.isTouchSelectionMode()) {
+      return;
+    }
+    this.estimateTime();
+  }
+
   estimateTime(): void {
     if (this.task().subTaskIds?.length > 0) {
       return;
@@ -933,7 +1154,7 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
   addAttachment(): void {
     this._matDialog
       .open(DialogEditTaskAttachmentComponent, {
-        data: {},
+        data: { taskId: this.task().id },
       })
       .afterClosed()
       .subscribe((result) => {
@@ -951,6 +1172,10 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
       this._taskService.showSubTasks(task.id);
     }
     this._addSubtaskInputService.requestOpen(parentId);
+  }
+
+  duplicateTask(): void {
+    this._taskDuplicateService.duplicate(this.task());
   }
 
   onAddSubtaskInputClosed(reason: AddSubtaskInputCloseReason): void {
@@ -1010,6 +1235,7 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
   }
 
   toggleTaskDone(): void {
+    if (!this._multiSelect.isTouchSelectionMode()) this._multiSelect.clear();
     window.clearTimeout(this._doneAnimationTimeout);
     this.focusNext(true, true);
     this._doneAnimationTimeout = this._taskService.toggleDoneWithAnimation(
@@ -1042,10 +1268,22 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     if (task.issueWasUpdated) {
       this._taskService.markIssueUpdatesAsRead(task.id);
     }
-    this.toggleShowDetailPanel(ev);
+    // In its plain 'chat' state the button reads as a notes indicator (it also
+    // shows for issue-linked tasks without notes, hence the notes guard), so
+    // land on the notes section — expanded and scrolled into view — rather
+    // than the collapsed accordion; on mobile that used to cost a second tap
+    // on "Note" (#9850).
+    const targetPanel =
+      this.toggleButtonIcon() === 'chat' && task.notes
+        ? TaskDetailTargetPanel.Notes
+        : TaskDetailTargetPanel.Default;
+    this.toggleShowDetailPanel(ev, targetPanel);
   }
 
-  toggleShowDetailPanel(ev?: MouseEvent): void {
+  toggleShowDetailPanel(
+    ev?: MouseEvent,
+    targetPanel: TaskDetailTargetPanel = TaskDetailTargetPanel.Default,
+  ): void {
     const isInTaskDetailPanel =
       this._elementRef.nativeElement.closest('task-detail-panel');
     if (isInTaskDetailPanel && !this._wasClickedInDoubleClickRange) {
@@ -1060,7 +1298,7 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     if (this.isSelected()) {
       this._taskService.setSelectedId(null);
     } else {
-      this._taskService.setSelectedId(this.task().id);
+      this._taskService.setSelectedId(this.task().id, targetPanel);
     }
     if (ev) {
       ev.preventDefault();
@@ -1121,7 +1359,19 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     );
   }
 
+  clearSelectionOnTitleClick(event: MouseEvent): void {
+    if (
+      !isInteractiveTarget(event.target) &&
+      !isMultiSelectModifierEvent(event) &&
+      !this._multiSelect.isTouchSelectionMode()
+    )
+      this._multiSelect.clear();
+  }
+
   titleBarClick(event: MouseEvent): void {
+    if (isMultiSelectModifierEvent(event) || this._multiSelect.isTouchSelectionMode()) {
+      return;
+    }
     const targetEl = event.target as HTMLElement;
     if (targetEl.closest('task-title')) {
       return;
@@ -1211,16 +1461,24 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     this._elementRef.nativeElement.focus();
   }
 
+  private _getRowMenuPosition(): { x: number; y: number } {
+    const rect = (this._elementRef.nativeElement as HTMLElement).getBoundingClientRect();
+    return { x: rect.left + Math.min(rect.width / 2, 200), y: rect.bottom };
+  }
+
   focusTitleForEdit(): void {
     const taskTitleEditEl = this.taskTitleEditEl();
     if (!taskTitleEditEl) {
-      TaskLog.log(taskTitleEditEl);
       throw new Error('No el');
     }
     taskTitleEditEl.focusInput();
   }
 
   onHostTouchStart(): void {
+    // Drag is disabled in touch selection mode; don't arm the lift visual.
+    if (this._multiSelect.isTouchSelectionMode()) {
+      return;
+    }
     this._dragReadyTimeout = window.setTimeout(() => {
       this.isDragReady.set(true);
     }, DRAG_DELAY_FOR_TOUCH);
@@ -1251,6 +1509,29 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
 
   openContextMenu(event?: TouchEvent | MouseEvent | KeyboardEvent): void {
     this.taskTitleEditEl()?.cancelEditing();
+    // A selected row opens the bulk menu for the whole selection; an unselected
+    // row while a selection exists clears it and acts alone (file-manager rule).
+    // In touch selection mode the menu only ever acts on the selection, so an
+    // unselected row joins it first instead of silently ending the mode.
+    if (this._multiSelect.isSelecting()) {
+      if (
+        this._multiSelect.isTouchSelectionMode() &&
+        !this._multiSelect.has(this.task().id)
+      ) {
+        this._multiSelect.toggle(this.task().id);
+      }
+      if (this._multiSelect.has(this.task().id)) {
+        event?.preventDefault();
+        event?.stopPropagation();
+        const pos =
+          event instanceof MouseEvent
+            ? { x: event.clientX, y: event.clientY }
+            : this._getRowMenuPosition();
+        this._multiSelect.requestMenuOpen(pos);
+        return;
+      }
+      this._multiSelect.clear();
+    }
     if (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -1274,107 +1555,18 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     this._taskService.updateTags(this.task(), tagIds);
   }
 
-  // TODO extract so service
   moveTaskToProject(projectId: string): void {
     const t = this.task();
     if (projectId === t.projectId) {
       return;
-    } else if (!t.repeatCfgId) {
-      this._taskService.moveToProject(t, projectId);
-      setTimeout(() => this.focusNext(true));
-    } else {
-      forkJoin([
-        this._taskRepeatCfgService
-          .getTaskRepeatCfgByIdAllowUndefined$(t.repeatCfgId)
-          .pipe(first()),
-        this._taskService.getTasksWithSubTasksByRepeatCfgId$(t.repeatCfgId).pipe(first()),
-        this._taskService.getArchiveTasksForRepeatCfgId(t.repeatCfgId),
-        this._projectService.getByIdOnce$(projectId),
-      ])
-        .pipe(
-          concatMap(
-            ([
-              reminderCfg,
-              nonArchiveInstancesWithSubTasks,
-              archiveInstances,
-              targetProject,
-            ]) => {
-              TaskLog.log({
-                reminderCfg,
-                nonArchiveInstancesWithSubTasks,
-                archiveInstances,
-              });
-
-              // Repeat config was deleted (e.g. via cross-client sync) but the task
-              // still references it — treat it as a plain task move instead of
-              // crashing on the missing config. (#8715)
-              if (!reminderCfg) {
-                this._taskService.moveToProject(this.task(), projectId);
-                setTimeout(() => this.focusNext(true));
-                return EMPTY;
-              }
-
-              // if there is only a single instance (probably just created) than directly update the task repeat cfg
-              if (
-                nonArchiveInstancesWithSubTasks.length === 1 &&
-                archiveInstances.length === 0
-              ) {
-                this._taskRepeatCfgService.updateTaskRepeatCfg(reminderCfg.id, {
-                  projectId,
-                });
-                this._taskService.moveToProject(this.task(), projectId);
-                setTimeout(() => this.focusNext(true));
-                return EMPTY;
-              }
-
-              return this._matDialog
-                .open(DialogConfirmComponent, {
-                  data: {
-                    okTxt: T.F.TASK_REPEAT.D_CONFIRM_MOVE_TO_PROJECT.OK,
-                    message: T.F.TASK_REPEAT.D_CONFIRM_MOVE_TO_PROJECT.MSG,
-                    translateParams: {
-                      projectName: targetProject?.title ?? _MISSING_PROJECT_,
-                      tasksNr:
-                        nonArchiveInstancesWithSubTasks.length + archiveInstances.length,
-                    },
-                  },
-                })
-                .afterClosed()
-                .pipe(
-                  tap((isConfirm) => {
-                    if (isConfirm) {
-                      this._taskRepeatCfgService.updateTaskRepeatCfg(reminderCfg.id, {
-                        projectId,
-                      });
-                      nonArchiveInstancesWithSubTasks.forEach((nonArchiveTask) => {
-                        this._taskService.moveToProject(nonArchiveTask, projectId);
-                      });
-
-                      const archiveUpdates: Update<TaskCopy>[] = [];
-                      archiveInstances.forEach((archiveTask) => {
-                        archiveUpdates.push({
-                          id: archiveTask.id,
-                          changes: { projectId },
-                        });
-                        if (archiveTask.subTaskIds.length) {
-                          archiveTask.subTaskIds.forEach((subId) => {
-                            archiveUpdates.push({
-                              id: subId,
-                              changes: { projectId },
-                            });
-                          });
-                        }
-                      });
-                      this._taskService.updateArchiveTasks(archiveUpdates);
-                      setTimeout(() => this.focusNext(true));
-                    }
-                  }),
-                );
-            },
-          ),
-        )
-        .subscribe(() => this.focusSelf());
     }
+    this._taskMoveToProjectService.moveToProject(t, projectId).then((isMoved) => {
+      if (isMoved) {
+        setTimeout(() => this.focusNext(true));
+      } else {
+        this.focusSelf();
+      }
+    });
   }
 
   moveToBacklog(): void {
@@ -1386,34 +1578,42 @@ export class TaskComponent implements OnDestroy, AfterViewInit {
     }
   }
 
-  moveToToday(): void {
-    const t = this.task();
-    if (!t.projectId) {
+  /**
+   * `taskScheduleToday` (Shift+T, "Schedule task for today"). Schedules only —
+   * it must never change list position, because #8592 asked for the
+   * backlog→regular move to leave the schedule alone via BOTH the context menu
+   * and this shortcut. Keeping the two intents apart is what stops #8592 and
+   * #9563 from taking turns being broken; the context menu's own moveToToday()
+   * owns the position-only move.
+   *
+   * A backlog task does not need the move to land on Today: membership is
+   * computed from dueDay/dueWithTime alone (computeOrderedTaskIdsForToday),
+   * never from project.backlogTaskIds.
+   */
+  scheduleForToday(): void {
+    // Nothing to do, and doing it anyway is destructive: planTasksForToday
+    // clears remindAt unconditionally, so this would drop the reminder of a
+    // task due at a time today. The "Add to Today" button hides itself in this
+    // state for the same reason.
+    if (this.isScheduledToday()) {
       return;
     }
-    // An overdue task is never in the backlog, so the position-only move below
-    // early-returns for it (moveProjectTaskToRegularListAuto) and Shift+T would
-    // no-op. Schedule it for today instead — the same thing the "Add to My Day"
-    // button and Schedule → Today do (#8851). Overdue vs. backlog→regular are
-    // cleanly separated because overdue tasks are never in the backlog. Exclude
-    // done tasks: a done task with a stale past dueDay can still sit in the
-    // backlog, and it should take the position-only move, not be re-added to
-    // Today. (isTaskOverdue stays done-agnostic — selectOverdueTasks needs
-    // done tasks included.)
-    if (
-      !t.isDone &&
-      isTaskOverdue(
-        t,
-        this._dateService.todayStr(),
-        this._dateService.getStartOfNextDayDiffMs(),
-      )
-    ) {
-      this.addToMyDay();
+    // Completion never synthesizes a dueDay (see task-related-model.effects.ts):
+    // done tasks reach Today's Done list via isDone, and dating one instead
+    // inflates the daily summary's done count for today.
+    if (this.task().isDone) {
       return;
     }
-    // Moving to the regular list is a list-position change only; it must not
-    // schedule the task for today (#8592).
-    this._projectService.moveTaskToTodayList(t.id, t.projectId);
+    this.addToMyDay();
+  }
+
+  scheduleForTodayWithFocus(): void {
+    this._storeNextFocusEl();
+    this.scheduleForToday();
+    // Same focus handling as the sibling schedule shortcuts: keep focus on the
+    // task, and only advance if scheduling removed the row from this list (the
+    // Planner/work-view overdue panels).
+    this.focusSelfOrNextIfNotPossible();
   }
 
   trackByProjectId(i: number, project: Project): string {

@@ -158,8 +158,7 @@ test.describe('@supersync @pruning Other client post-import ops sync correctly',
 
       if (syncResult === 'dialog') {
         // Choose "Use My Data" to preserve the import
-        await clientA.sync.syncImportUseLocalBtn.click();
-        await syncImportDialog.waitFor({ state: 'hidden', timeout: 5000 });
+        await clientA.sync.chooseSyncImportUseLocal();
         await clientA.sync.syncCheckIcon.waitFor({ state: 'visible', timeout: 30000 });
       }
 
@@ -297,8 +296,8 @@ test.describe('@supersync @pruning Other client post-import ops sync correctly',
       );
 
       // No sync errors
-      const errorSnackA = clientA.page.locator('simple-snack-bar.error');
-      const errorSnackB = clientB.page.locator('simple-snack-bar.error');
+      const errorSnackA = clientA.page.locator('snack-custom .wrapper.error');
+      const errorSnackB = clientB.page.locator('snack-custom .wrapper.error');
       await expect(errorSnackA).not.toBeVisible({ timeout: 5000 });
       await expect(errorSnackB).not.toBeVisible({ timeout: 5000 });
 

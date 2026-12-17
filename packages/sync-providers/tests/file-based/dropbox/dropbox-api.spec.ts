@@ -7,6 +7,7 @@ import {
   UploadRevToMatchMismatchAPIError,
 } from '../../../src/errors';
 import {
+  Dropbox,
   type DropboxCfg,
   type DropboxDeps,
   type DropboxPrivateCfg,
@@ -300,6 +301,36 @@ describe('DropboxApi', () => {
       await expect(
         dropboxApi.upload({ path: '/test/file.json', data: 'test' }),
       ).rejects.toThrow(TooManyRequestsAPIError);
+    });
+
+    it('should return the successful retry after a rate limit with retry_after', async () => {
+      vi.useFakeTimers();
+      try {
+        fetchSpy
+          .mockResolvedValueOnce({
+            ok: false,
+            status: 429,
+            json: () =>
+              Promise.resolve({
+                error_summary: 'too_many_write_operations/..',
+                error: { retry_after: 1 },
+              }),
+          } as Response)
+          .mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            json: () => Promise.resolve({ rev: 'retried-rev' }),
+          } as Response);
+
+        const upload = dropboxApi.upload({ path: '/test/file.json', data: 'test' });
+        const settled = expect(upload).resolves.toEqual({ rev: 'retried-rev' });
+        await vi.advanceTimersByTimeAsync(2000);
+
+        await settled;
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -836,6 +867,35 @@ describe('DropboxApi Native Platform Routing', () => {
   });
 
   describe('error handling on native platform', () => {
+    it('should return the successful retry after a rate limit with retry_after', async () => {
+      vi.useFakeTimers();
+      try {
+        nativeExecutor
+          .mockResolvedValueOnce({
+            status: 429,
+            headers: {},
+            data: JSON.stringify({
+              error_summary: 'too_many_write_operations/..',
+              error: { retry_after: 1 },
+            }),
+          })
+          .mockResolvedValueOnce({
+            status: 200,
+            headers: {},
+            data: JSON.stringify({ rev: 'retried-rev' }),
+          });
+
+        const upload = dropboxApi.upload({ path: '/test/file.json', data: 'test' });
+        const settled = expect(upload).resolves.toEqual({ rev: 'retried-rev' });
+        await vi.advanceTimersByTimeAsync(2000);
+
+        await settled;
+        expect(nativeExecutor).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('should handle 401 errors and retry on native platform', async () => {
       let callCount = 0;
       nativeExecutor.mockImplementation(async (options): Promise<NativeHttpResponse> => {
@@ -892,5 +952,49 @@ describe('DropboxApi Native Platform Routing', () => {
         dropboxApi.download({ path: '/test/nonexistent.json' }),
       ).rejects.toThrow(RemoteFileNotFoundAPIError);
     });
+  });
+});
+
+// Exercise the public provider AND its API encoder: auto-v3 folder creation
+// relies on null meaning create-only. Dropbox has no browser E2E harness.
+describe('Dropbox provider conditional creation', () => {
+  it('does not turn a new-file write into an update of concurrent remote data', async () => {
+    const { deps, fetchSpy, credentialStore } = makeDeps();
+    vi.mocked(credentialStore.load).mockResolvedValue({
+      accessToken: 'token',
+      refreshToken: 'refresh',
+    });
+    let remote = 'pf_2__{"version":2,"state":{"task":{"ids":["remote-task"]}}}';
+    const original = remote;
+    fetchSpy.mockImplementation(async (url: string, init: RequestInit) => {
+      if (url.endsWith('/get_metadata')) {
+        return new Response(JSON.stringify({ rev: 'concurrent-v2-rev' }), {
+          status: 200,
+        });
+      }
+      const args = JSON.parse(new Headers(init.headers).get('Dropbox-API-Arg')!) as {
+        mode: Record<string, string>;
+      };
+      if (args.mode['.tag'] === 'add') {
+        return new Response(JSON.stringify({ error_summary: 'path/conflict/file/...' }), {
+          status: 409,
+        });
+      }
+      remote = String(init.body);
+      return new Response(JSON.stringify({ rev: 'overwritten', size: remote.length }), {
+        status: 200,
+      });
+    });
+    const provider = new Dropbox({ appKey: 'test-key', basePath: '/' }, deps);
+    await expect(
+      provider.uploadFile(
+        'sync-data.json',
+        'pf_3__{"version":3,"format":"split"}',
+        null,
+        false,
+      ),
+    ).rejects.toThrow(UploadRevToMatchMismatchAPIError);
+    expect(remote).toBe(original);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

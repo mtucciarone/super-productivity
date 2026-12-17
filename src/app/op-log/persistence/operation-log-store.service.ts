@@ -1,11 +1,13 @@
 import { inject, Injectable } from '@angular/core';
 import type { RemoteOperationApplyStorePort } from '@sp/sync-core';
-import { DBSchema, IDBPDatabase, openDB } from 'idb';
+import { IDBPDatabase, openDB } from 'idb';
+import { OpLogDB } from './op-log-idb.types';
 import {
   Operation,
   OperationLogEntry,
   VectorClock,
   isFullStateOpType,
+  isGenesisEntityType,
   FULL_STATE_OP_TYPES,
 } from '../core/operation.types';
 import { StorageQuotaExceededError } from '../core/errors/sync-errors';
@@ -17,6 +19,7 @@ import {
   STORE_NAMES,
   SINGLETON_KEY,
   BACKUP_KEY,
+  CATCH_UP_LEDGER_META_KEY,
   FULL_STATE_OPS_META_KEY,
   LEGACY_TERMINAL_REMOTE_FAILURES_MIGRATION_META_KEY,
   LEGACY_TERMINAL_REMOTE_FAILURES_MIGRATION_VERSION,
@@ -24,7 +27,6 @@ import {
   RAW_REBUILD_RECOVERY_META_KEY,
   OPS_INDEXES,
   ArchiveStoreEntry,
-  ProfileDataStoreEntry,
 } from './db-keys.const';
 import {
   buildFullStateOpsMeta,
@@ -40,6 +42,18 @@ import {
 import { runDbUpgrade } from './db-upgrade';
 import { OpLogDbAdapter, OpLogTx } from './op-log-db-adapter';
 import { OP_LOG_DB_ADAPTER_FACTORY } from './op-log-db-adapter.token';
+import {
+  clearImportBackupTx,
+  ImportBackupCaptureMeta,
+  ImportBackupEntry,
+  ImportBackupMeta,
+  ImportBackupRef,
+  listImportBackupsTx,
+  pruneImportBackupRingTx,
+  loadImportBackupByIdTx,
+  loadImportBackupTx,
+  saveImportBackupTx,
+} from './import-backup-ring.util';
 import { Log } from '../../core/log';
 import {
   IDB_OPEN_RETRIES,
@@ -51,23 +65,30 @@ import {
 import { IndexedDBOpenError } from '../core/errors/indexed-db-open.error';
 import { limitVectorClockSize, vectorClockToString } from '../../core/util/vector-clock';
 import { CLIENT_ID_PROVIDER, ClientIdProvider } from '../util/client-id.provider';
+import { TabSeqFrontierService } from './tab-seq-frontier.service';
 import { CompactOperation } from './compact/compact-operation.types';
+import { isCompactOperation, encodeOperation } from './compact/operation-codec.service';
 import {
-  isCompactOperation,
-  decodeOperation,
-  encodeOperation,
-} from './compact/operation-codec.service';
-import { uuidv7 } from '../../util/uuid-v7';
+  CatchUpLedgerEntry,
+  LegacyTerminalRemoteFailuresMigrationEntry,
+  RawRebuildIncompleteEntry,
+  RawRebuildRecoveryEntry,
+  ReplayAnchorSnapshot,
+  StateCacheEntry,
+  StoredOperationLogEntry,
+  VectorClockEntry,
+  decodeStoredEntry,
+  getOpId,
+  getStoredOpType,
+} from './operation-log-store-rows';
 import { LockService } from '../sync/lock.service';
-
-/**
- * Vector clock entry stored in the vector_clock object store.
- * Contains the clock and last update timestamp.
- */
-interface VectorClockEntry {
-  clock: VectorClock;
-  lastUpdate: number;
-}
+import { rebaseLocalClockOnDurable } from './operation-log-clock.util';
+import { settleSupersededLocalOpsInTx } from './settle-superseded-local-ops.util';
+import {
+  rebaseKeptOpsInTx,
+  rebasePendingLocalOpsInTx,
+} from './rebase-pending-local-ops.util';
+import { acknowledgeOperations } from './acknowledge-operations.util';
 
 export interface MixedSourceOperationBatch {
   ops: readonly Operation[];
@@ -81,102 +102,13 @@ export interface MixedSourceWrittenOperation {
   source: 'local' | 'remote';
 }
 
-export interface ImportBackupRef {
-  backupId: string;
-  savedAt: number;
-}
-
-export interface ImportBackupEntry extends ImportBackupRef {
-  state: unknown;
-}
-
-/**
- * Shape stored in the `state_cache` store (keyPath `id`).
- *
- * `id` is optional in the type so the read-side return types stay assignable
- * from the looser snapshot shapes callers/tests construct (the pre-migration
- * return types did not surface `id`); the field is always present on rows
- * actually written here.
- */
-interface StateCacheEntry {
-  id?: string;
-  state: unknown;
-  lastAppliedOpSeq: number;
-  vectorClock: VectorClock;
-  compactedAt: number;
-  schemaVersion?: number;
-  compactionCounter?: number;
-  snapshotEntityKeys?: string[];
-}
-
-export interface RawRebuildIncompleteEntry {
-  incomplete: true;
-  startedAt: number;
-  preservedLocalOps: Operation[];
-  backupRef?: ImportBackupRef;
-}
-
-export interface RawRebuildRecoveryEntry {
-  backupId: string;
-  backupSavedAt: number;
-  completedAt: number;
-}
-
-interface LegacyTerminalRemoteFailuresMigrationEntry {
-  version: number;
-}
-
-type OpLogMetaEntry =
-  | FullStateOpsMetaEntry
-  | RawRebuildIncompleteEntry
-  | RawRebuildRecoveryEntry
-  | LegacyTerminalRemoteFailuresMigrationEntry;
-
-/**
- * Stored operation log entry that can hold either compact or full operation format.
- * Used internally for backwards compatibility with existing data.
- */
-interface StoredOperationLogEntry {
-  seq: number;
-  op: Operation | CompactOperation;
-  appliedAt: number;
-  source: 'local' | 'remote';
-  syncedAt?: number;
-  rejectedAt?: number;
-  reducerRejectedAt?: number;
-  applicationStatus?: 'pending' | 'archive_pending' | 'applied' | 'failed';
-  retryCount?: number;
-}
-
-/**
- * Decodes a stored entry to a full OperationLogEntry.
- * Handles both compact and full operation formats for backwards compatibility.
- */
-const decodeStoredEntry = (stored: StoredOperationLogEntry): OperationLogEntry => {
-  const op = isCompactOperation(stored.op) ? decodeOperation(stored.op) : stored.op;
-  return {
-    seq: stored.seq,
-    op,
-    appliedAt: stored.appliedAt,
-    source: stored.source,
-    syncedAt: stored.syncedAt,
-    rejectedAt: stored.rejectedAt,
-    reducerRejectedAt: stored.reducerRejectedAt,
-    applicationStatus: stored.applicationStatus,
-    retryCount: stored.retryCount,
-  };
-};
-
-/**
- * Extracts the operation ID from either compact or full format.
- * Both formats use 'id' as the key for IndexedDB index compatibility.
- */
-const getOpId = (op: Operation | CompactOperation): string => {
-  return op.id;
-};
-
-const getStoredOpType = (op: Operation | CompactOperation): string =>
-  isCompactOperation(op) ? op.o : op.opType;
+export type {
+  ImportBackupRef,
+  ImportBackupEntry,
+  ImportBackupMeta,
+  ImportBackupReason,
+  ImportBackupCaptureMeta,
+} from './import-backup-ring.util';
 
 /**
  * Calculates the durable clock after a reducer-committed remote batch.
@@ -242,114 +174,24 @@ const calculateRemoteClockMerge = (
   );
 };
 
-// Note: DBSchema requires literal string keys matching STORE_NAMES values
-interface OpLogDB extends DBSchema {
-  [STORE_NAMES.OPS]: {
-    key: number; // seq
-    value: StoredOperationLogEntry;
-    indexes: {
-      [OPS_INDEXES.BY_ID]: string;
-      [OPS_INDEXES.BY_SYNCED_AT]: number;
-      // PERF: Compound index for efficient queries on remote ops by status
-      [OPS_INDEXES.BY_SOURCE_AND_STATUS]: [string, string];
-    };
-  };
-  [STORE_NAMES.STATE_CACHE]: {
-    key: string;
-    value: {
-      id: string;
-      state: unknown;
-      lastAppliedOpSeq: number;
-      vectorClock: VectorClock;
-      compactedAt: number;
-      schemaVersion?: number;
-      compactionCounter?: number; // Tracks ops since last compaction (persistent)
-      snapshotEntityKeys?: string[]; // Entity keys that existed at compaction time
-    };
-  };
-  [STORE_NAMES.IMPORT_BACKUP]: {
-    key: string;
-    value: {
-      id: string;
-      state: unknown;
-      savedAt: number;
-      backupId?: string;
-    };
-  };
-  /**
-   * Stores the current vector clock for local changes.
-   * This is the single source of truth for the vector clock, updated atomically
-   * with operation writes to avoid multiple database transactions per action.
-   */
-  [STORE_NAMES.VECTOR_CLOCK]: {
-    key: string; // SINGLETON_KEY ('current')
-    value: VectorClockEntry;
-  };
-  /**
-   * Stores archiveYoung data (recently archived tasks, < 21 days).
-   * Migrated from legacy 'pf' database in version 4.
-   */
-  [STORE_NAMES.ARCHIVE_YOUNG]: {
-    key: string; // SINGLETON_KEY ('current')
-    value: ArchiveStoreEntry;
-  };
-  /**
-   * Stores archiveOld data (older archived tasks, >= 21 days).
-   * Migrated from legacy 'pf' database in version 4.
-   */
-  [STORE_NAMES.ARCHIVE_OLD]: {
-    key: string; // SINGLETON_KEY ('current')
-    value: ArchiveStoreEntry;
-  };
-  /**
-   * Stores profile data (CompleteBackup) for user profile switching.
-   * Moved from localStorage to avoid 5-10 MB quota limits.
-   */
-  [STORE_NAMES.PROFILE_DATA]: {
-    key: string; // profile ID
-    value: ProfileDataStoreEntry;
-  };
-  /**
-   * Stores the sync clientId (device identity). Consolidated from legacy 'pf'
-   * in version 6 so destructive-flow rotation joins the atomic transaction in
-   * runDestructiveStateReplacement. See issue #7732.
-   */
-  [STORE_NAMES.CLIENT_ID]: {
-    key: string; // SINGLETON_KEY ('current')
-    value: string; // the clientId
-  };
-  /**
-   * Stores small derived metadata records. Full-state op refs live here so sync
-   * filtering does not need to scan and decode the full ops table every call.
-   */
-  [STORE_NAMES.META]: {
-    key: string;
-    value: OpLogMetaEntry;
-  };
-}
-
 type OpLogStoreName = (typeof STORE_NAMES)[keyof typeof STORE_NAMES];
 
 /**
- * Rebases a local operation's proposed clock onto the durable clock read in
- * the same transaction: entry-wise max, with this client's counter bumped
- * past the durable value. Makes counter reuse/regression unrepresentable
- * regardless of what the caller derived its proposed clock from (#8939).
+ * Re-bound inside the transaction: merging bounded durable/proposed clocks can
+ * exceed MAX_VECTOR_CLOCK_SIZE. Preserve the same authors as pruneClockForStorage.
  */
-const rebaseLocalClockOnDurable = (
-  durableClock: VectorClock,
-  proposedClock: VectorClock,
-  clientId: string,
+const boundRebasedClock = (
+  clock: VectorClock,
+  currentClientId: string | null,
+  importAuthorId: string | undefined,
 ): VectorClock => {
-  const merged: VectorClock = { ...durableClock };
-  for (const [id, counter] of Object.entries(proposedClock)) {
-    merged[id] = Math.max(merged[id] ?? 0, counter);
+  if (!currentClientId) {
+    return clock;
   }
-  merged[clientId] = Math.max(
-    (durableClock[clientId] ?? 0) + 1,
-    proposedClock[clientId] ?? 0,
+  return limitVectorClockSize(
+    clock,
+    importAuthorId ? [currentClientId, importAuthorId] : [currentClientId],
   );
-  return merged;
 };
 
 /**
@@ -366,11 +208,19 @@ const rebaseLocalClockOnDurable = (
 export class OperationLogStoreService implements RemoteOperationApplyStorePort<Operation> {
   private clientIdProvider: ClientIdProvider = inject(CLIENT_ID_PROVIDER);
   private readonly _lockService = inject(LockService);
+  // #9438 INVARIANT: every method that adds rows to STORE_NAMES.OPS must
+  // report the committed seqs after its transaction commits — observeOwnWrite
+  // for plain appends, establishFrontier only when the method also installs
+  // the state cache the live store will match. A missed observe makes the
+  // next observed write look like a foreign gap and silently disables
+  // snapshot saves + compaction for the session (all platforms) — see the
+  // TabSeqFrontierService doc.
+  private readonly _tabSeqFrontier = inject(TabSeqFrontierService);
   private _db?: IDBPDatabase<OpLogDB>;
   private _initPromise?: Promise<void>;
-  // Phase A migration seam: methods migrated off direct `idb` route through
-  // this adapter, which operates on the SAME connection adopted in init().
-  // Phase B: the backend (IndexedDB vs SQLite) comes from DI.
+  // All reads/writes route through this adapter, which operates on the SAME
+  // connection this service opens and adopts in init(). It comes from DI and is
+  // always IndexedDB (the SQLite backend is parked, see OP_LOG_DB_ADAPTER_FACTORY).
   private readonly _adapter: OpLogDbAdapter = inject(OP_LOG_DB_ADAPTER_FACTORY)();
 
   // Cache for getAppliedOpIds() to avoid full table scans on every download
@@ -385,15 +235,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
   private _vectorClockCache: VectorClock | null = null;
 
   async init(): Promise<void> {
-    // Self-managing backends (e.g. SQLite) own their handle and create their own
-    // schema via the adapter — they need no WebView IndexedDB connection. Opening
-    // one would both leave the adapter's tables uncreated AND still touch the
-    // evictable WebView store this migration exists to escape. Only the
-    // adopt-connection (IndexedDB) backend opens/owns a connection here.
-    if (!this._adapter.adoptConnection) {
-      await this._adapter.init();
-      return;
-    }
     const db = await this._openDbWithRetry();
     db.addEventListener('close', () => {
       Log.warn(
@@ -401,7 +242,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       );
       this._db = undefined;
       this._initPromise = undefined;
-      this._adapter.adoptConnection?.(undefined);
+      this._adapter.adoptConnection(undefined);
     });
     // A newer tab is upgrading SUP_OPS (a future schema bump). Close now so this
     // connection does not block the upgrade; the next access reopens
@@ -410,12 +251,12 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       db.close();
       this._db = undefined;
       this._initPromise = undefined;
-      this._adapter.adoptConnection?.(undefined);
+      this._adapter.adoptConnection(undefined);
     });
     this._db = db;
-    // Route already-migrated methods through the shared adapter on this same
-    // connection (Phase A incremental migration; see indexed-db-op-log-adapter).
-    this._adapter.adoptConnection?.(db);
+    // Lend this connection to the adapter so both share it (see
+    // indexed-db-op-log-adapter).
+    this._adapter.adoptConnection(db);
   }
 
   /**
@@ -534,7 +375,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
 
   /**
    * Builds a StoredOperationLogEntry (minus auto-incremented seq) from an
-   * Operation, encoding it to compact format. Shared by append/appendBatch/
+   * Operation, encoding it to compact format. Shared by append/
    * appendBatchSkipDuplicates/appendWithVectorClockOverwrite.
    */
   private _buildStoredEntry(
@@ -555,12 +396,11 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
   /**
    * Shared error handler for append operations.
    * Translates IndexedDB DOMExceptions into typed application errors.
-   * ConstraintError also invalidates the applied-op-ids cache (issue #6213).
+   * A ConstraintError aborts the transaction, so nothing is written and the
+   * applied-op-ids cache (keyed on the last seq) stays valid (#11469).
    */
   private _handleAppendError(e: unknown): never {
     if (e instanceof DOMException && e.name === 'ConstraintError') {
-      this._appliedOpIdsCache = null;
-      this._cacheLastSeq = 0;
       throw new Error(DUPLICATE_OPERATION_ERROR_MSG);
     }
     if (e instanceof DOMException && e.name === 'QuotaExceededError') {
@@ -705,6 +545,31 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     return undefined;
   }
 
+  /** Merges remote clocks into the durable clock with a fresh in-transaction read. */
+  private async _mergeRemoteClocksInTx(
+    tx: OpLogTx,
+    ops: readonly Operation[],
+    currentClientId: string | null,
+  ): Promise<{ clockBefore: VectorClock; clockToStore: VectorClock }> {
+    const entry = await tx.get<VectorClockEntry>(STORE_NAMES.VECTOR_CLOCK, SINGLETON_KEY);
+    const clockBefore = entry?.clock ?? {};
+    const clockToStore = calculateRemoteClockMerge(clockBefore, ops, {
+      currentClientId,
+      storedImportAuthorId: await this._getLatestFullStateAuthorInTx(tx),
+    });
+    const clockEntry: VectorClockEntry = { clock: clockToStore, lastUpdate: Date.now() };
+    await tx.put(STORE_NAMES.VECTOR_CLOCK, clockEntry, SINGLETON_KEY);
+    return { clockBefore, clockToStore };
+  }
+
+  private _boundRebasedClockInTx(
+    tx: OpLogTx,
+    clientId: string,
+  ): (clock: VectorClock) => Promise<VectorClock> {
+    return async (clock) =>
+      boundRebasedClock(clock, clientId, await this._getLatestFullStateAuthorInTx(tx));
+  }
+
   private async _rebuildFullStateOpsMeta(): Promise<FullStateOpsMetaEntry> {
     const refs: FullStateOpRef[] = [];
     await this._adapter.iterate<StoredOperationLogEntry>(
@@ -742,22 +607,125 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
   ): Promise<number> {
     await this._ensureInit();
     try {
-      if (isFullStateOpType(op.opType)) {
-        return await this._adapter.transaction(
-          [STORE_NAMES.OPS, STORE_NAMES.META],
-          'readwrite',
-          async (tx) => {
-            const entry = this._buildStoredEntry(op, source, options);
-            const seq = await tx.add(STORE_NAMES.OPS, entry);
-            await this._recordFullStateOpInTx(tx, entry.op, seq);
-            return seq;
-          },
+      const seq = isFullStateOpType(op.opType)
+        ? await this._adapter.transaction(
+            [STORE_NAMES.OPS, STORE_NAMES.META],
+            'readwrite',
+            async (tx) => {
+              const entry = this._buildStoredEntry(op, source, options);
+              const writtenSeq = await tx.add(STORE_NAMES.OPS, entry);
+              await this._recordFullStateOpInTx(tx, entry.op, writtenSeq);
+              return writtenSeq;
+            },
+          )
+        : await this._adapter.add(
+            STORE_NAMES.OPS,
+            this._buildStoredEntry(op, source, options),
+          );
+      this._tabSeqFrontier.observeOwnWrite(seq);
+      return seq;
+    } catch (e) {
+      this._handleAppendError(e);
+    }
+  }
+
+  /**
+   * Atomically appends an operation and installs its matching replay anchor.
+   * The snapshot frontier and working clock cannot move independently from
+   * the operation, so a concurrent tab's later append remains replayable and
+   * its clock advancement cannot be overwritten by a follow-up write.
+   */
+  async appendOperationAndSnapshot(
+    op: Operation,
+    source: 'local' | 'remote',
+    snapshot: ReplayAnchorSnapshot,
+  ): Promise<number> {
+    const vectorClock = await this.pruneClockForStorage(snapshot.vectorClock);
+    // Resolved out here: both lookups are async and must not run while the
+    // IndexedDB transaction below is open.
+    const currentClientId = await this.clientIdProvider.loadClientId();
+    const importAuthorId = (await this.getLatestFullStateOp())?.clientId;
+    return this._appendOperationAndSnapshot(op, source, snapshot, vectorClock, true, {
+      currentClientId,
+      importAuthorId,
+    });
+  }
+
+  private async _appendOperationAndSnapshot(
+    op: Operation,
+    source: 'local' | 'remote',
+    snapshot: ReplayAnchorSnapshot,
+    vectorClock: VectorClock,
+    rebaseOnDurable = false,
+    rebaseAuthors?: {
+      currentClientId: string | null;
+      importAuthorId: string | undefined;
+    },
+  ): Promise<number> {
+    await this._ensureInit();
+    const storeNames: OpLogStoreName[] = [
+      STORE_NAMES.OPS,
+      STORE_NAMES.STATE_CACHE,
+      STORE_NAMES.VECTOR_CLOCK,
+    ];
+    if (isFullStateOpType(op.opType)) {
+      storeNames.push(STORE_NAMES.META);
+    }
+    let committedClock = vectorClock;
+    try {
+      const seq = await this._adapter.transaction(storeNames, 'readwrite', async (tx) => {
+        let operationToStore = op;
+        if (rebaseOnDurable) {
+          const currentClockEntry = await tx.get<VectorClockEntry>(
+            STORE_NAMES.VECTOR_CLOCK,
+            SINGLETON_KEY,
+          );
+          const durableClock = currentClockEntry?.clock ?? {};
+          const bound = (clock: VectorClock): VectorClock =>
+            boundRebasedClock(
+              clock,
+              rebaseAuthors?.currentClientId ?? null,
+              rebaseAuthors?.importAuthorId,
+            );
+          operationToStore = {
+            ...op,
+            vectorClock: bound(
+              rebaseLocalClockOnDurable(durableClock, op.vectorClock, op.clientId),
+            ),
+          };
+          committedClock = bound(
+            rebaseLocalClockOnDurable(durableClock, vectorClock, op.clientId),
+          );
+        }
+        const entry = this._buildStoredEntry(operationToStore, source);
+        const writtenSeq = await tx.add(STORE_NAMES.OPS, entry);
+        await this._recordFullStateOpInTx(tx, entry.op, writtenSeq);
+        await tx.put(STORE_NAMES.STATE_CACHE, {
+          id: SINGLETON_KEY,
+          state: snapshot.state,
+          lastAppliedOpSeq: writtenSeq,
+          vectorClock: committedClock,
+          compactedAt: snapshot.compactedAt,
+          ...(snapshot.schemaVersion === undefined
+            ? {}
+            : { schemaVersion: snapshot.schemaVersion }),
+        } satisfies StateCacheEntry);
+        await tx.put(
+          STORE_NAMES.VECTOR_CLOCK,
+          {
+            clock: committedClock,
+            lastUpdate: snapshot.compactedAt,
+          } satisfies VectorClockEntry,
+          SINGLETON_KEY,
         );
-      }
-      return await this._adapter.add(
-        STORE_NAMES.OPS,
-        this._buildStoredEntry(op, source, options),
-      );
+        return writtenSeq;
+      });
+      this._vectorClockCache = { ...committedClock };
+      this._invalidateUnsyncedCache();
+      // The cache installed above IS the state the caller hydrates from, so
+      // the tab's applied frontier is exactly this seq (#9438).
+      this._tabSeqFrontier.establishFrontier(seq);
+      return seq;
     } catch (e) {
       this._handleAppendError(e);
     }
@@ -773,78 +741,24 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     op: Operation,
     state: unknown,
   ): Promise<number> {
-    await this._ensureInit();
-    const now = Date.now();
-    try {
-      const seq = await this._adapter.transaction(
-        [STORE_NAMES.OPS, STORE_NAMES.STATE_CACHE, STORE_NAMES.VECTOR_CLOCK],
-        'readwrite',
-        async (tx) => {
-          const writtenSeq = await tx.add(
-            STORE_NAMES.OPS,
-            this._buildStoredEntry(op, 'local'),
-          );
-          await tx.put(STORE_NAMES.STATE_CACHE, {
-            id: SINGLETON_KEY,
-            state,
-            lastAppliedOpSeq: writtenSeq,
-            vectorClock: op.vectorClock,
-            compactedAt: now,
-            schemaVersion: op.schemaVersion,
-          } satisfies StateCacheEntry);
-          await tx.put(
-            STORE_NAMES.VECTOR_CLOCK,
-            {
-              clock: op.vectorClock,
-              lastUpdate: now,
-            } satisfies VectorClockEntry,
-            SINGLETON_KEY,
-          );
-          return writtenSeq;
-        },
-      );
-      this._vectorClockCache = { ...op.vectorClock };
-      this._invalidateUnsyncedCache();
-      return seq;
-    } catch (e) {
-      this._handleAppendError(e);
-    }
-  }
-
-  async appendBatch(
-    ops: Operation[],
-    source: 'local' | 'remote' = 'local',
-    options?: { pendingApply?: boolean },
-  ): Promise<number[]> {
-    await this._ensureInit();
-    try {
-      const storeNames: OpLogStoreName[] = [STORE_NAMES.OPS];
-      if (ops.some((op) => isFullStateOpType(op.opType))) {
-        storeNames.push(STORE_NAMES.META);
-      }
-      return await this._adapter.transaction(storeNames, 'readwrite', async (tx) => {
-        const seqs: number[] = [];
-        for (const op of ops) {
-          const entry = this._buildStoredEntry(op, source, options);
-          const seq = await tx.add(STORE_NAMES.OPS, entry);
-          await this._recordFullStateOpInTx(tx, entry.op, seq);
-          seqs.push(seq);
-        }
-        return seqs;
-      });
-    } catch (e) {
-      this._handleAppendError(e);
-    }
+    const snapshot = {
+      state,
+      vectorClock: op.vectorClock,
+      compactedAt: Date.now(),
+      schemaVersion: op.schemaVersion,
+    };
+    return this._appendOperationAndSnapshot(op, 'local', snapshot, op.vectorClock);
   }
 
   /**
    * Appends operations to the store, silently skipping any that already exist.
    *
-   * Unlike appendBatch(), this method does NOT throw on duplicate operations.
+   * Unlike append(), this method does NOT throw on duplicate operations.
    * It checks each op's ID against the IndexedDB `byId` unique index within
    * the same readwrite transaction before inserting. This eliminates the
-   * TOCTOU race between filterNewOps() and appendBatch() that caused
-   * persistent "Duplicate operation detected" errors (issue #6343).
+   * TOCTOU race between a separate getAppliedOpIds() filter and a throwing
+   * batch append (since removed, #11469) that caused persistent
+   * "Duplicate operation detected" errors (issue #6343).
    *
    * @param ops Operations to append
    * @param source Whether these are local or remote operations
@@ -895,6 +809,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     // was never replaced — a permanent local edit loss. Rejecting them here ties
     // their fate to the state replacement.
     rejectOpIds?: readonly string[];
+    // Pending local ops kept on top of the snapshot (#10972), moved past it.
+    keepOpIds?: readonly string[];
     archiveYoung?: ArchiveStoreEntry['data'];
     archiveOld?: ArchiveStoreEntry['data'];
   }): Promise<{ seqs: number[]; writtenOps: Operation[]; skippedCount: number }> {
@@ -926,7 +842,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
           let preAppendLastSeq = 0;
           await tx.iterate<StoredOperationLogEntry>(
             STORE_NAMES.OPS,
-            { direction: 'prev' },
+            { direction: 'prev', limit: 1 },
             (_value, key) => {
               if (typeof key !== 'number') {
                 throw new Error('Operation sequence key is not numeric');
@@ -939,23 +855,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
             throw new Error(
               'Cannot commit a file snapshot after the operation-log tail changed',
             );
-          }
-
-          // Reject superseded local ops inside this transaction so their
-          // rejection is atomic with the state replacement — never orphaned by
-          // a rolled-back baseline (see rejectOpIds doc above).
-          if (opts.rejectOpIds?.length) {
-            for (const opId of opts.rejectOpIds) {
-              const rejectEntry = await tx.getFromIndex<StoredOperationLogEntry>(
-                STORE_NAMES.OPS,
-                OPS_INDEXES.BY_ID,
-                opId,
-              );
-              if (rejectEntry) {
-                rejectEntry.rejectedAt = opts.compactedAt;
-                await tx.put(STORE_NAMES.OPS, rejectEntry);
-              }
-            }
           }
 
           const seqs: number[] = [];
@@ -983,6 +882,16 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
             snapshotFrontier = Math.max(snapshotFrontier, seq);
             seqs.push(seq);
             writtenOps.push(op);
+          }
+          // Atomic with the state replacement — never orphaned by a
+          // rolled-back baseline (see rejectOpIds doc above).
+          const keptEntries = await settleSupersededLocalOpsInTx(tx, {
+            rejectOpIds: opts.rejectOpIds,
+            keepOpIds: opts.keepOpIds,
+            rejectedAt: opts.compactedAt,
+          });
+          for (const entry of keptEntries) {
+            await tx.add(STORE_NAMES.OPS, entry);
           }
 
           await tx.put(STORE_NAMES.STATE_CACHE, {
@@ -1012,13 +921,21 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
             } satisfies ArchiveStoreEntry);
           }
 
-          return { seqs, writtenOps, skippedCount };
+          return { seqs, writtenOps, skippedCount, snapshotFrontier };
         }),
       );
 
       this._vectorClockCache = { ...prunedVectorClock };
       this._invalidateAppliedAndUnsyncedCaches();
-      return result;
+      // The committed baseline replaces this tab's live state (dispatched by
+      // the caller inside the same locked section), so its frontier is the
+      // tab's applied frontier (#9438). Kept rows above it count once re-applied.
+      this._tabSeqFrontier.establishFrontier(result.snapshotFrontier);
+      return {
+        seqs: result.seqs,
+        writtenOps: result.writtenOps,
+        skippedCount: result.skippedCount,
+      };
     } catch (e) {
       this._handleAppendError(e);
     }
@@ -1064,7 +981,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
           let preAppendLastSeq = 0;
           await tx.iterate<StoredOperationLogEntry>(
             STORE_NAMES.OPS,
-            { direction: 'prev' },
+            { direction: 'prev', limit: 1 },
             (_value, key) => {
               if (typeof key !== 'number') {
                 throw new Error('Operation sequence key is not numeric');
@@ -1119,6 +1036,9 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
         );
       }
 
+      for (const seq of seqs) {
+        this._tabSeqFrontier.observeOwnWrite(seq);
+      }
       return { seqs, writtenOps, skippedCount };
     } catch (e) {
       if (e instanceof DOMException && e.name === 'QuotaExceededError') {
@@ -1140,28 +1060,53 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
    * predecessor IDs can be rejected in that same transaction. Missing or
    * inactive IDs abort the commit so callers cannot mistake a partial recovery
    * for success.
+   * Repair archives join this transaction; their caller must hold TASK_ARCHIVE
+   * from snapshot capture through this commit. Omitted partitions stay untouched.
+   * `rebaseKept` moves still-pending kept ops plus their written successors past
+   * the stored rows in this transaction (see `rebasePendingLocalOps`); `written`
+   * returns the re-clocked successors. A crash between two commits would leave
+   * a delta that the server rejects as stale.
    */
   async appendMixedSourceBatchSkipDuplicates(
     batches: readonly MixedSourceOperationBatch[],
-    options?: { rejectOpIds?: readonly string[] },
+    options?: {
+      rejectOpIds?: readonly string[];
+      archiveYoung?: ArchiveStoreEntry['data'];
+      archiveOld?: ArchiveStoreEntry['data'];
+      rebaseKept?: {
+        opIds: Iterable<string>;
+        successorOpIds?: ReadonlySet<string>;
+        clockToDominate: VectorClock;
+      };
+    },
   ): Promise<{ written: MixedSourceWrittenOperation[]; skippedCount: number }> {
     const nonEmptyBatches = batches.filter((batch) => batch.ops.length > 0);
     const rejectOpIds = [...new Set(options?.rejectOpIds ?? [])];
-    if (nonEmptyBatches.length === 0 && rejectOpIds.length === 0) {
+    // rebaseKept runs even for empty batches: callers have no separate re-clock.
+    if (!nonEmptyBatches.length && !rejectOpIds.length && !options?.rebaseKept) {
       return { written: [], skippedCount: 0 };
     }
 
     await this._ensureInit();
     const hasLocalOps = nonEmptyBatches.some((batch) => batch.source === 'local');
-    const currentClientId = hasLocalOps
-      ? await this.clientIdProvider.loadClientId()
-      : null;
+    const rebaseKept = options?.rebaseKept;
+    const currentClientId =
+      hasLocalOps || rebaseKept ? await this.clientIdProvider.loadClientId() : null;
     if (hasLocalOps && !currentClientId) {
       throw new Error('Cannot append local operations without a current client ID.');
     }
 
     const storeNames: OpLogStoreName[] = [STORE_NAMES.OPS, STORE_NAMES.VECTOR_CLOCK];
+    const archives = [
+      [STORE_NAMES.ARCHIVE_YOUNG, options?.archiveYoung],
+      [STORE_NAMES.ARCHIVE_OLD, options?.archiveOld],
+    ] as const;
+    for (const [name, data] of archives) {
+      if (data !== undefined) storeNames.push(name);
+    }
+    if (rebaseKept) storeNames.push(STORE_NAMES.STATE_CACHE);
     if (
+      rebaseKept ||
       nonEmptyBatches.some((batch) =>
         batch.ops.some((op) => isFullStateOpType(op.opType)),
       )
@@ -1172,6 +1117,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     const written: MixedSourceWrittenOperation[] = [];
     let skippedCount = 0;
     let committedClock: VectorClock | undefined;
+    let didRebase = false;
     const committedAt = Date.now();
 
     try {
@@ -1253,6 +1199,24 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
             SINGLETON_KEY,
           );
         }
+        const rebasedClock =
+          rebaseKept && currentClientId
+            ? await rebaseKeptOpsInTx(tx, {
+                ...rebaseKept,
+                written,
+                clientId: currentClientId,
+                boundClock: this._boundRebasedClockInTx(tx, currentClientId),
+              })
+            : undefined;
+        if (rebasedClock) {
+          committedClock = rebasedClock;
+          didRebase = true;
+        }
+        for (const [name, data] of archives) {
+          if (data !== undefined) {
+            await tx.put(name, { id: SINGLETON_KEY, data, lastModified: committedAt });
+          }
+        }
       });
     } catch (e) {
       this._handleAppendError(e);
@@ -1261,10 +1225,54 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     if (committedClock) {
       this._vectorClockCache = { ...committedClock };
     }
-    if (rejectOpIds.length > 0) {
+    if (rejectOpIds.length > 0 || didRebase) {
       this._invalidateUnsyncedCache();
     }
+    for (const writtenOp of written) {
+      this._tabSeqFrontier.observeOwnWrite(writtenOp.seq);
+    }
     return { written, skippedCount };
+  }
+
+  /**
+   * Moves pending local ops past `clockToDominate` IN PLACE, in seq order: id, seq
+   * and payload stay, so an additive `syncTimeSpent` replays once. Only for unstored
+   * ops or receipt-recoverable SuperSync deltas; caller holds OPERATION_LOG. No-op if
+   * any row is no longer pending for this client (e.g. another tab synced it).
+   */
+  async rebasePendingLocalOps(
+    opIds: readonly string[],
+    clockToDominate: VectorClock,
+  ): Promise<Operation[]> {
+    await this._ensureInit();
+    const clientId = await this.clientIdProvider.loadClientId();
+    if (!clientId) return [];
+    let result: Awaited<ReturnType<typeof rebasePendingLocalOpsInTx>>;
+    await this._adapter.transaction(
+      [
+        STORE_NAMES.OPS,
+        STORE_NAMES.VECTOR_CLOCK,
+        STORE_NAMES.STATE_CACHE,
+        STORE_NAMES.META,
+      ],
+      'readwrite',
+      async (tx) => {
+        result = await rebasePendingLocalOpsInTx(tx, {
+          opIds,
+          clockToDominate,
+          clientId,
+          boundClock: this._boundRebasedClockInTx(tx, clientId),
+        });
+      },
+    );
+    if (result) this._vectorClockCache = { ...result.committedClock };
+    this._invalidateUnsyncedCache();
+    return result?.rebased ?? [];
+  }
+
+  /** Drops this tab's unsynced cache, which cannot see another tab's rebases. */
+  invalidateUnsyncedCache(): void {
+    this._invalidateUnsyncedCache();
   }
 
   /**
@@ -1301,11 +1309,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       [STORE_NAMES.OPS, STORE_NAMES.VECTOR_CLOCK, STORE_NAMES.META],
       'readwrite',
       async (tx) => {
-        const currentEntry = await tx.get<VectorClockEntry>(
-          STORE_NAMES.VECTOR_CLOCK,
-          SINGLETON_KEY,
-        );
-
         for (const seq of seqs) {
           const entry = await tx.get<StoredOperationLogEntry>(STORE_NAMES.OPS, seq);
           if (entry?.applicationStatus !== 'pending') {
@@ -1345,17 +1348,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
 
         // Resolved AFTER the rejection writes so a full-state op rejected in
         // this very checkpoint can no longer name the protected author (#9096).
-        const storedImportAuthorId = await this._getLatestFullStateAuthorInTx(tx);
-        committedClock = calculateRemoteClockMerge(currentEntry?.clock ?? {}, ops, {
-          currentClientId,
-          storedImportAuthorId,
-        });
-
-        await tx.put(
-          STORE_NAMES.VECTOR_CLOCK,
-          { clock: committedClock, lastUpdate: Date.now() } satisfies VectorClockEntry,
-          SINGLETON_KEY,
-        );
+        committedClock = (await this._mergeRemoteClocksInTx(tx, ops, currentClientId))
+          .clockToStore;
       },
     );
 
@@ -1398,11 +1392,10 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     await this._ensureInit();
     let storedEntries: StoredOperationLogEntry[];
     try {
-      // Exact compound-key match expressed as a degenerate [k, k] range.
       storedEntries = await this._adapter.getAllFromIndex<StoredOperationLogEntry>(
         STORE_NAMES.OPS,
         OPS_INDEXES.BY_SOURCE_AND_STATUS,
-        { lower: ['remote', 'pending'], upper: ['remote', 'pending'] },
+        ['remote', 'pending'],
       );
     } catch (e) {
       // Fallback for databases created before version 3 index migration
@@ -1429,17 +1422,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       id,
     );
     return !!entry;
-  }
-
-  /**
-   * Filters out operations that already exist in the store.
-   * More efficient than calling hasOp() for each op individually.
-   * @returns Only the operations that don't already exist in the store
-   */
-  async filterNewOps(ops: Operation[]): Promise<Operation[]> {
-    if (ops.length === 0) return [];
-    const appliedIds = await this.getAppliedOpIds();
-    return ops.filter((op) => !appliedIds.has(op.id));
   }
 
   /**
@@ -1555,20 +1537,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     }
 
     return (await findLatest(await this._rebuildFullStateOpsMeta())).entry;
-  }
-
-  /**
-   * Deletes all full-state operations (SYNC_IMPORT, BACKUP_IMPORT, REPAIR) from the local store.
-   *
-   * This is used when force-downloading remote state (USE_REMOTE in conflict resolution).
-   * The local import operation must be removed so that incoming remote ops aren't filtered
-   * against it.
-   *
-   * @returns Number of operations deleted
-   */
-  async clearFullStateOps(): Promise<number> {
-    // Deleting all full-state ops is the no-exclusion case of clearFullStateOpsExcept.
-    return this.clearFullStateOpsExcept([]);
   }
 
   /**
@@ -1716,24 +1684,24 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     // Initial cache build - full scan required
     const entries = await this._adapter.getAll<StoredOperationLogEntry>(STORE_NAMES.OPS);
     // Handle both compact and full operation formats
-    this._appliedOpIdsCache = new Set(entries.map((e) => getOpId(e.op)));
+    const catchUpOpIds = (await this._loadCatchUpLedger())?.opIds ?? [];
+    this._appliedOpIdsCache = new Set([
+      ...entries.map((e) => getOpId(e.op)),
+      ...catchUpOpIds,
+    ]);
     this._cacheLastSeq = currentLastSeq;
 
     return new Set(this._appliedOpIdsCache);
   }
 
-  async markSynced(seqs: number[]): Promise<void> {
+  async markSynced(
+    seqs: number[],
+    originals?: ReadonlyMap<string, Operation>,
+  ): Promise<void> {
     await this._ensureInit();
-    const now = Date.now();
-    await this._adapter.transaction([STORE_NAMES.OPS], 'readwrite', async (tx) => {
-      for (const seq of seqs) {
-        const entry = await tx.get<StoredOperationLogEntry>(STORE_NAMES.OPS, seq);
-        if (entry) {
-          entry.syncedAt = now;
-          await tx.put(STORE_NAMES.OPS, entry);
-        }
-      }
-    });
+    await this._adapter.transaction([STORE_NAMES.OPS], 'readwrite', (tx) =>
+      acknowledgeOperations(tx, seqs, originals),
+    );
     this._invalidateUnsyncedCache();
   }
 
@@ -1750,29 +1718,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
         if (entry) {
           entry.rejectedAt = now;
           await tx.put(STORE_NAMES.OPS, entry);
-        }
-      }
-    });
-    this._invalidateUnsyncedCache();
-  }
-
-  /**
-   * Clears all unsynced local operations by marking them as rejected.
-   * Used when force-downloading remote state to discard local changes.
-   */
-  async clearUnsyncedOps(): Promise<void> {
-    await this._ensureInit();
-
-    const unsynced = await this.getUnsynced();
-    if (unsynced.length === 0) return;
-
-    const now = Date.now();
-    await this._adapter.transaction([STORE_NAMES.OPS], 'readwrite', async (tx) => {
-      for (const entry of unsynced) {
-        const stored = await tx.get<StoredOperationLogEntry>(STORE_NAMES.OPS, entry.seq);
-        if (stored) {
-          stored.rejectedAt = now;
-          await tx.put(STORE_NAMES.OPS, stored);
         }
       }
     });
@@ -1868,15 +1813,12 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
         this._adapter.getAllFromIndex<StoredOperationLogEntry>(
           STORE_NAMES.OPS,
           OPS_INDEXES.BY_SOURCE_AND_STATUS,
-          {
-            lower: ['remote', 'archive_pending'],
-            upper: ['remote', 'archive_pending'],
-          },
+          ['remote', 'archive_pending'],
         ),
         this._adapter.getAllFromIndex<StoredOperationLogEntry>(
           STORE_NAMES.OPS,
           OPS_INDEXES.BY_SOURCE_AND_STATUS,
-          { lower: ['remote', 'failed'], upper: ['remote', 'failed'] },
+          ['remote', 'failed'],
         ),
       ]);
       storedEntries = [...archivePendingEntries, ...failedEntries];
@@ -1943,10 +1885,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     await this._adapter.iterate<StoredOperationLogEntry>(
       STORE_NAMES.OPS,
       // Pure read on the hottest path (getUnsynced/getAppliedOpIds); readonly
-      // so it takes no exclusive write lock. On IndexedDB it runs concurrently
-      // with appends; on the single-connection SQLite backend it queues in the
-      // shared serializer but holds it only for one SELECT (no BEGIN…COMMIT).
-      { direction: 'prev', mode: 'readonly' },
+      // so it takes no exclusive write lock and runs concurrently with appends.
+      { direction: 'prev', mode: 'readonly', limit: 1 },
       (_value, key) => {
         lastSeq = key as number;
         return 'stop';
@@ -1956,20 +1896,45 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
   }
 
   /**
-   * Checks if there are any operations that have been synced to the server.
-   * Used to distinguish between:
-   * - Fresh client (only local ops, never synced) → NOT a server migration
-   * - Client that previously synced (has synced ops) → Server migration scenario
-   *
-   * NOTE: Excludes MIGRATION and RECOVERY entity types from the check.
-   * These are special ops created during local migration from legacy data and
-   * don't represent real sync history with a remote server. Including them
-   * would incorrectly trigger server migration when multiple clients with
-   * legacy data join a new sync group.
+   * First (lowest-seq) entry, or undefined when empty. Decodes one row (#9921);
+   * `limit: 1` pushes the bound into the adapter so the walk stops after one row
+   * instead of materializing the table before the visitor stops (#9932).
+   */
+  async getFirstOpEntry(): Promise<OperationLogEntry | undefined> {
+    await this._ensureInit();
+    let firstEntry: OperationLogEntry | undefined;
+    await this._adapter.iterate<StoredOperationLogEntry>(
+      STORE_NAMES.OPS,
+      { mode: 'readonly', limit: 1 },
+      (value) => {
+        firstEntry = decodeStoredEntry(value);
+        return 'stop';
+      },
+    );
+    return firstEntry;
+  }
+
+  /**
+   * Returns the total number of operations currently in the op-log store.
+   * Backed by the adapter's `count()` — a single native count query (an engine-side
+   * key walk on IndexedDB), milliseconds even at 100k+ ops — so it is fine to call
+   * on every startup. Used to detect an op-log that has grown large enough to
+   * warrant compaction (see STARTUP_COMPACTION_OP_THRESHOLD).
+   */
+  async countOps(): Promise<number> {
+    await this._ensureInit();
+    return this._adapter.count(STORE_NAMES.OPS);
+  }
+
+  /**
+   * Whether any op was ever synced with a server: false for a fresh client
+   * (local ops only), true for one that synced before (server-migration case).
+   * Genesis ops (isGenesisEntityType) don't count — they come from the local
+   * legacy migration, and counting them would trigger server migration when
+   * several legacy clients join a new sync group.
    */
   async hasSyncedOps(): Promise<boolean> {
     await this._ensureInit();
-    // Use the bySyncedAt index to find synced ops, but exclude MIGRATION/RECOVERY
     let foundRealSyncedOp = false;
     await this._adapter.iterate<StoredOperationLogEntry>(
       STORE_NAMES.OPS,
@@ -1979,15 +1944,55 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
         const op = value.op;
         // Handle both compact format ('e') and full format ('entityType')
         const entityType = isCompactOperation(op) ? op.e : (op as Operation).entityType;
-        // Skip MIGRATION and RECOVERY entity types - they're not real sync history
-        if (entityType !== 'MIGRATION' && entityType !== 'RECOVERY') {
+        if (!isGenesisEntityType(entityType)) {
           foundRealSyncedOp = true;
           return 'stop';
         }
         return 'continue';
       },
     );
-    return foundRealSyncedOp;
+    // A catch-up ledger only ever lists downloaded ops.
+    return foundRealSyncedOp || (await this._loadCatchUpLedger()) !== undefined;
+  }
+
+  /**
+   * Saves a state cache that contains ops without rows (rowless catch-up). The
+   * same transaction merges their clocks, so a crash never leaves the clock
+   * ahead of the saved state, and adds their ids to the ledger: they count as
+   * applied and as synced. Earlier ids stay, as a failed cursor save
+   * re-downloads them.
+   */
+  async saveCatchUpStateCache(
+    snapshot: Parameters<OperationLogStoreService['saveStateCache']>[0],
+    ops: Operation[],
+  ): Promise<void> {
+    await this._ensureInit();
+    const currentClientId = await this.clientIdProvider.loadClientId();
+    const key = CATCH_UP_LEDGER_META_KEY;
+    const { OPS, STATE_CACHE, VECTOR_CLOCK, META } = STORE_NAMES;
+    let vectorClock: VectorClock = {};
+    // shortcut: only wipes shrink the ledger — prune ids below the saved cursor if heavy
+    await this._adapter.transaction(
+      [OPS, STATE_CACHE, VECTOR_CLOCK, META],
+      'readwrite',
+      async (tx) => {
+        vectorClock = (await this._mergeRemoteClocksInTx(tx, ops, currentClientId))
+          .clockToStore;
+        const earlier = await tx.get<CatchUpLedgerEntry>(META, key);
+        const opIds = [...(earlier?.opIds ?? []), ...ops.map((op) => op.id)];
+        await tx.put(STATE_CACHE, { id: SINGLETON_KEY, ...snapshot, vectorClock });
+        await tx.put(META, { opIds }, key);
+      },
+    );
+    this._vectorClockCache = vectorClock;
+    ops.forEach((op) => this._appliedOpIdsCache?.add(op.id));
+  }
+
+  private _loadCatchUpLedger(): Promise<CatchUpLedgerEntry | undefined> {
+    return this._adapter.get<CatchUpLedgerEntry>(
+      STORE_NAMES.META,
+      CATCH_UP_LEDGER_META_KEY,
+    );
   }
 
   async saveStateCache(snapshot: {
@@ -1995,7 +2000,12 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     lastAppliedOpSeq: number;
     vectorClock: VectorClock;
     compactedAt: number;
-    schemaVersion?: number;
+    // Required so no writer can forget it (#8770). Version-stamping
+    // invariant: only stamp the version the migration chain actually
+    // produced for `state` — never CURRENT_SCHEMA_VERSION onto data of
+    // unverified schema (that freezes it under a label Checkpoint B then
+    // trusts unvalidated on every later boot).
+    schemaVersion: number;
     snapshotEntityKeys?: string[];
   }): Promise<void> {
     await this._ensureInit();
@@ -2016,8 +2026,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       SINGLETON_KEY,
     );
     // Return null if cache doesn't exist or if state is null/undefined.
-    // incrementCompactionCounter() may create a cache entry with state: null
-    // just to track the counter - this shouldn't be treated as a valid snapshot.
+    // A counter-only entry (state: null, as once written just to track the
+    // compaction counter) isn't a valid snapshot and shouldn't be treated as one.
     if (!cache || cache.state === null || cache.state === undefined) {
       return null;
     }
@@ -2044,19 +2054,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
         id: BACKUP_KEY,
       });
     }
-  }
-
-  /**
-   * Loads the backup state cache, if one exists.
-   * Used for crash recovery during migration.
-   */
-  async loadStateCacheBackup(): Promise<StateCacheEntry | null> {
-    await this._ensureInit();
-    const backup = await this._adapter.get<StateCacheEntry>(
-      STORE_NAMES.STATE_CACHE,
-      BACKUP_KEY,
-    );
-    return backup || null;
   }
 
   /**
@@ -2098,6 +2095,18 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
   // ============================================================
   // Persistent Compaction Counter
   // ============================================================
+  //
+  // SUPERSEDED / removal candidate: this persisted counter was meant to carry the
+  // "ops since last compaction" count across restarts, but its writer had no
+  // production callers and was removed (restorable from git history), and every
+  // `saveStateCache` put wipes the field, so `getCompactionCounter` effectively
+  // always returns 0. Cross-restart op-log growth is now bounded by the startup
+  // op-count check in OperationLogCompactionService.compactIfBloated(), invoked by
+  // the hydrator after each successful boot (STARTUP_COMPACTION_OP_THRESHOLD).
+  // The mid-session trigger uses only the in-memory counter in OperationLogEffects.
+  // Removing this plumbing is a worthwhile follow-up but is deferred: `getCompactionCounter`
+  // currently doubles as the seed seam for the effect's compaction-threshold unit
+  // tests, so removal needs those tests migrated first.
 
   /**
    * Gets the current compaction counter value.
@@ -2110,46 +2119,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       SINGLETON_KEY,
     );
     return cache?.compactionCounter ?? 0;
-  }
-
-  /**
-   * Atomically increments the compaction counter and returns the new value.
-   * Uses a transaction to ensure the read-modify-write is atomic across tabs.
-   * Used to track operations since last compaction across tabs/restarts.
-   */
-  async incrementCompactionCounter(): Promise<number> {
-    await this._ensureInit();
-    return this._adapter.transaction(
-      [STORE_NAMES.STATE_CACHE],
-      'readwrite',
-      async (tx) => {
-        const cache = await tx.get<StateCacheEntry>(
-          STORE_NAMES.STATE_CACHE,
-          SINGLETON_KEY,
-        );
-
-        if (!cache) {
-          // No state cache yet - create one with counter starting at 1
-          // Provide default values for required schema fields
-          await tx.put(STORE_NAMES.STATE_CACHE, {
-            id: SINGLETON_KEY,
-            state: null,
-            lastAppliedOpSeq: 0,
-            vectorClock: {},
-            compactedAt: 0,
-            compactionCounter: 1,
-          });
-          return 1;
-        }
-
-        const newCount = (cache.compactionCounter ?? 0) + 1;
-        await tx.put(STORE_NAMES.STATE_CACHE, {
-          ...cache,
-          compactionCounter: newCount,
-        });
-        return newCount;
-      },
-    );
   }
 
   /**
@@ -2189,7 +2158,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       STORE_NAMES.VECTOR_CLOCK,
       STORE_NAMES.ARCHIVE_YOUNG,
       STORE_NAMES.ARCHIVE_OLD,
-      STORE_NAMES.PROFILE_DATA,
       STORE_NAMES.CLIENT_ID,
       STORE_NAMES.META,
     ];
@@ -2200,96 +2168,63 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
     });
     this._invalidateAppliedAndUnsyncedCaches();
     this._vectorClockCache = null;
+    this._tabSeqFrontier.resetToUnestablished();
   }
 
   // ============================================================
-  // Import Backup (pre-import state preservation)
+  // Import Backup (pre-replacement recovery ring)
   // ============================================================
 
+  private _importBackupTx<T>(
+    mode: 'readonly' | 'readwrite',
+    fn: (tx: OpLogTx) => Promise<T>,
+  ): Promise<T> {
+    return this._adapter.transaction([STORE_NAMES.IMPORT_BACKUP], mode, fn);
+  }
+
   /**
-   * Saves a backup of the current state before an import operation.
-   * This allows manual recovery if the import causes issues.
-   *
-   * Migrated to route through `_adapter` (Phase A). Behavior is identical:
-   * the adapter operates on the same connection adopted in `init()`.
+   * Captures the current state before a destructive replacement (import, force
+   * download, remote full-state op) so the user can recover from it. Rotates the
+   * ring and points the Undo slot at the new snapshot.
    */
-  async saveImportBackup(state: unknown): Promise<ImportBackupRef> {
+  async saveImportBackup(
+    state: unknown,
+    meta?: ImportBackupCaptureMeta,
+  ): Promise<ImportBackupRef> {
     await this._ensureInit();
-    const savedAt = Date.now();
-    const backupId = uuidv7();
-    await this._adapter.put(STORE_NAMES.IMPORT_BACKUP, {
-      id: SINGLETON_KEY,
-      state,
-      savedAt,
-      backupId,
-    });
-    return { backupId, savedAt };
+    return this._importBackupTx('readwrite', (tx) => saveImportBackupTx(tx, state, meta));
   }
 
-  /**
-   * Loads the import backup, if one exists.
-   */
+  /** Loads the snapshot the Undo slot points at, if any. */
   async loadImportBackup(): Promise<ImportBackupEntry | null> {
     await this._ensureInit();
-    return this._adapter.transaction(
-      [STORE_NAMES.IMPORT_BACKUP],
-      'readwrite',
-      async (tx) => {
-        const backup = await tx.get<{
-          state: unknown;
-          savedAt: number;
-          backupId?: string;
-        }>(STORE_NAMES.IMPORT_BACKUP, SINGLETON_KEY);
-        if (!backup) {
-          return null;
-        }
+    return this._importBackupTx('readwrite', loadImportBackupTx);
+  }
 
-        // Lazily give pre-token backup rows an opaque identity. From this read
-        // onward even a same-millisecond slot replacement cannot masquerade as
-        // the backup offered by a durable Undo marker.
-        const backupId = backup.backupId ?? uuidv7();
-        if (backup.backupId === undefined) {
-          await tx.put(STORE_NAMES.IMPORT_BACKUP, {
-            id: SINGLETON_KEY,
-            ...backup,
-            backupId,
-          });
-        }
-        return { state: backup.state, savedAt: backup.savedAt, backupId };
-      },
+  async loadImportBackupById(backupId: string): Promise<ImportBackupEntry | null> {
+    await this._ensureInit();
+    return this._importBackupTx('readonly', (tx) => loadImportBackupByIdTx(tx, backupId));
+  }
+
+  /** Ring metadata, newest first; never loads snapshot state. */
+  async listImportBackups(): Promise<ImportBackupMeta[]> {
+    await this._ensureInit();
+    return this._importBackupTx('readonly', listImportBackupsTx);
+  }
+
+  /** Keeps `keep` snapshots, prioritizing the newest pre-replacement capture. */
+  async pruneImportBackups(keep: number, protectBackupId?: string): Promise<number> {
+    return this._importBackupTx('readwrite', (tx) =>
+      pruneImportBackupRingTx(tx, keep, protectBackupId),
     );
   }
 
-  /**
-   * Clears the import backup.
-   */
+  /** Retires the Undo slot (only if it still matches `expectedBackupId`). */
   async clearImportBackup(expectedBackupId?: string): Promise<void> {
     await this._ensureInit();
-    await this._adapter.transaction(
-      [STORE_NAMES.IMPORT_BACKUP],
-      'readwrite',
-      async (tx) => {
-        if (expectedBackupId !== undefined) {
-          const current = await tx.get<{ backupId?: string }>(
-            STORE_NAMES.IMPORT_BACKUP,
-            SINGLETON_KEY,
-          );
-          if (current?.backupId !== expectedBackupId) {
-            return;
-          }
-        }
-        await tx.delete(STORE_NAMES.IMPORT_BACKUP, SINGLETON_KEY);
-      },
+    await this._importBackupTx('readwrite', (tx) =>
+      clearImportBackupTx(tx, expectedBackupId),
     );
-  }
-
-  /**
-   * Checks if an import backup exists.
-   */
-  async hasImportBackup(): Promise<boolean> {
-    await this._ensureInit();
-    const backup = await this._adapter.get(STORE_NAMES.IMPORT_BACKUP, SINGLETON_KEY);
-    return !!backup;
   }
 
   /**
@@ -2304,6 +2239,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       'readwrite',
       async (tx) => {
         await tx.clear(STORE_NAMES.OPS);
+        // The ledger stands in for rows, so it goes with them.
+        await tx.delete(STORE_NAMES.META, CATCH_UP_LEDGER_META_KEY);
         await tx.put(
           STORE_NAMES.META,
           buildFullStateOpsMeta([]),
@@ -2312,6 +2249,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       },
     );
     this._invalidateAppliedAndUnsyncedCaches();
+    // Frontier seqs are meaningless after an ops wipe (#9438).
+    this._tabSeqFrontier.resetToUnestablished();
   }
 
   /**
@@ -2364,6 +2303,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
               }
             }
             await tx.clear(STORE_NAMES.OPS);
+            // The ledger stands in for rows, so it goes with them.
+            await tx.delete(STORE_NAMES.META, CATCH_UP_LEDGER_META_KEY);
             await tx.put(
               STORE_NAMES.META,
               buildFullStateOpsMeta([]),
@@ -2416,6 +2357,9 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
 
       this._invalidateAppliedAndUnsyncedCaches();
       this._vectorClockCache = { ...opts.vectorClock };
+      // Ops were wiped and the remote replay has not run yet — the frontier is
+      // unknown until the follow-up hydration/baseline commit (#9438).
+      this._tabSeqFrontier.resetToUnestablished();
     } catch (e) {
       if (e instanceof DOMException && e.name === 'QuotaExceededError') {
         throw new StorageQuotaExceededError();
@@ -2694,8 +2638,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       }
     }
 
-    // Foreign awaits must stay OUTSIDE the transaction (IDB auto-commits,
-    // SQLite would deadlock on the connection queue).
+    // Foreign awaits must stay OUTSIDE the transaction (IDB auto-commits).
     const currentClientId = await this.clientIdProvider.loadClientId();
     if (!currentClientId) {
       Log.warn(
@@ -2710,21 +2653,11 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       [STORE_NAMES.OPS, STORE_NAMES.VECTOR_CLOCK, STORE_NAMES.META],
       'readwrite',
       async (tx) => {
-        const currentEntry = await tx.get<VectorClockEntry>(
-          STORE_NAMES.VECTOR_CLOCK,
-          SINGLETON_KEY,
-        );
-        clockBefore = currentEntry?.clock ?? {};
-        const storedImportAuthorId = await this._getLatestFullStateAuthorInTx(tx);
-        clockToStore = calculateRemoteClockMerge(clockBefore, ops, {
+        ({ clockBefore, clockToStore } = await this._mergeRemoteClocksInTx(
+          tx,
+          ops,
           currentClientId,
-          storedImportAuthorId,
-        });
-        await tx.put(
-          STORE_NAMES.VECTOR_CLOCK,
-          { clock: clockToStore, lastUpdate: Date.now() } satisfies VectorClockEntry,
-          SINGLETON_KEY,
-        );
+        ));
       },
     );
     this._vectorClockCache = clockToStore;
@@ -2793,35 +2726,41 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       if (isFullStateOpType(op.opType)) {
         storeNames.push(STORE_NAMES.META);
       }
-      return await this._adapter.transaction(storeNames, 'readwrite', async (tx) => {
-        // 1. Append operation to ops store (encoded to compact format)
-        const entry = this._buildStoredEntry(op, source, options);
-        const seq = await tx.add(STORE_NAMES.OPS, entry);
-        await this._recordFullStateOpInTx(tx, entry.op, seq);
+      const writtenSeq = await this._adapter.transaction(
+        storeNames,
+        'readwrite',
+        async (tx) => {
+          // 1. Append operation to ops store (encoded to compact format)
+          const entry = this._buildStoredEntry(op, source, options);
+          const seq = await tx.add(STORE_NAMES.OPS, entry);
+          await this._recordFullStateOpInTx(tx, entry.op, seq);
 
-        // 2. Update vector clock to match the operation's clock (only for
-        // local ops). The op.vectorClock already contains the incremented
-        // value from the caller; we store it as the current clock so
-        // subsequent operations can build on it.
-        if (source === 'local') {
-          await tx.put(
-            STORE_NAMES.VECTOR_CLOCK,
-            { clock: op.vectorClock, lastUpdate: Date.now() },
-            SINGLETON_KEY,
-          );
-          this._vectorClockCache = op.vectorClock;
-        }
+          // 2. Update vector clock to match the operation's clock (only for
+          // local ops). The op.vectorClock already contains the incremented
+          // value from the caller; we store it as the current clock so
+          // subsequent operations can build on it.
+          if (source === 'local') {
+            await tx.put(
+              STORE_NAMES.VECTOR_CLOCK,
+              { clock: op.vectorClock, lastUpdate: Date.now() },
+              SINGLETON_KEY,
+            );
+            this._vectorClockCache = op.vectorClock;
+          }
 
-        return seq;
-      });
+          return seq;
+        },
+      );
+      this._tabSeqFrontier.observeOwnWrite(writtenSeq);
+      return writtenSeq;
     } catch (e) {
       this._handleAppendError(e);
     }
   }
 
   /**
-   * Atomically retires a stale local REPAIR and installs its rebased replacement.
-   * Keeping the rejection marker, replacement op, vector clock, and state cache in
+   * Atomically retires a stale or rejected local full-state op (#11352) and
+   * installs its replacement REPAIR. Writing marker, op, clock and cache in
    * one transaction prevents a crash from leaving the repaired state without an
    * uploadable full-state boundary.
    */
@@ -2892,6 +2831,9 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
 
     this._vectorClockCache = committedClock ?? null;
     this._invalidateUnsyncedCache();
+    // The repaired state written above becomes this tab's live state, with
+    // the replacement op as its replay anchor (#9438).
+    this._tabSeqFrontier.establishFrontier(seq);
     return seq;
   }
 
@@ -2954,7 +2896,7 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       // tests (#7709) spy on the shared connection's `transaction` and poison
       // `opsStore.add`; that still fires here because the adapter operates on
       // that same adopted connection.
-      await this._lockService.request(LOCK_NAMES.TASK_ARCHIVE, () =>
+      const committedSeq = await this._lockService.request(LOCK_NAMES.TASK_ARCHIVE, () =>
         this._adapter.transaction(storeNames, 'readwrite', async (tx) => {
           if (opts.requiredImportBackupId !== undefined) {
             const currentBackup = await tx.get<{ backupId?: string }>(
@@ -2975,6 +2917,8 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
           await tx.put(STORE_NAMES.CLIENT_ID, syncImportOp.clientId, SINGLETON_KEY);
 
           await tx.clear(STORE_NAMES.OPS);
+          // The ledger stands in for rows, so it goes with them.
+          await tx.delete(STORE_NAMES.META, CATCH_UP_LEDGER_META_KEY);
 
           const seq = await tx.add(
             STORE_NAMES.OPS,
@@ -3026,12 +2970,17 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
               lastModified: compactedAt,
             });
           }
+
+          return seq;
         }),
       );
 
       // Reached only on a committed transaction.
       this._invalidateAppliedAndUnsyncedCaches();
       this._vectorClockCache = newVectorClock;
+      // The committed baseline becomes this tab's live state (the caller
+      // dispatches it), anchored at the SYNC_IMPORT op's seq (#9438).
+      this._tabSeqFrontier.establishFrontier(committedSeq);
       // The clientId rotated atomically with the stores above. Invalidate the
       // ClientIdService cache so the next read sees the rotated value. On
       // abort the transaction() above throws, so this is not reached and the
@@ -3043,47 +2992,6 @@ export class OperationLogStoreService implements RemoteOperationApplyStorePort<O
       }
       throw e;
     }
-  }
-  // ============================================================
-  // Profile Data Storage
-  // ============================================================
-
-  /**
-   * Saves profile data (CompleteBackup) for a specific profile.
-   */
-  async saveProfileData(
-    profileId: string,
-    data: ProfileDataStoreEntry['data'],
-  ): Promise<void> {
-    await this._ensureInit();
-    await this._adapter.put(STORE_NAMES.PROFILE_DATA, {
-      id: profileId,
-      data,
-      lastModified: Date.now(),
-    });
-  }
-
-  /**
-   * Loads profile data (CompleteBackup) for a specific profile.
-   * Returns null if no data exists for the given profile ID.
-   */
-  async loadProfileData(
-    profileId: string,
-  ): Promise<ProfileDataStoreEntry['data'] | null> {
-    await this._ensureInit();
-    const entry = await this._adapter.get<ProfileDataStoreEntry>(
-      STORE_NAMES.PROFILE_DATA,
-      profileId,
-    );
-    return entry?.data ?? null;
-  }
-
-  /**
-   * Deletes profile data for a specific profile.
-   */
-  async deleteProfileData(profileId: string): Promise<void> {
-    await this._ensureInit();
-    await this._adapter.delete(STORE_NAMES.PROFILE_DATA, profileId);
   }
 }
 

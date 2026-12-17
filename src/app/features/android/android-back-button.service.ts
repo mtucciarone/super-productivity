@@ -7,10 +7,14 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { HISTORY_STATE } from '../../app.constants';
 import { GlobalConfigService } from '../config/global-config.service';
 import { getStartPageUrlPath } from '../config/default-start-page.util';
+import { DefaultStartPage, getStartPageViewId } from '../config/default-start-page.const';
+import { selectAllBoards } from '../boards/store/boards.selectors';
 import { selectIsOverlayShown } from '../focus-mode/store/focus-mode.selectors';
 import { selectAllProjects } from '../project/store/project.selectors';
 import { hideFocusOverlay } from '../focus-mode/store/focus-mode.actions';
 import { LayoutService } from '../../core-ui/layout/layout.service';
+import { TaskFocusService } from '../tasks/task-focus.service';
+import { TaskMultiSelectService } from '../tasks/task-multi-select.service';
 
 /**
  * Implements Android back-button behavior for top-level (bottom-nav) destinations
@@ -36,9 +40,12 @@ export class AndroidBackButtonService {
   private readonly _store = inject(Store);
   private readonly _matDialog = inject(MatDialog);
   private readonly _layoutService = inject(LayoutService);
+  private readonly _taskFocusService = inject(TaskFocusService);
+  private readonly _taskMultiSelectService = inject(TaskMultiSelectService);
 
   private readonly _isFocusOverlayShown = this._store.selectSignal(selectIsOverlayShown);
   private readonly _allProjects = this._store.selectSignal(selectAllProjects);
+  private readonly _allBoards = this._store.selectSignal(selectAllBoards);
 
   handleBackButton(canGoBack = true): void {
     // 1. Focus mode is store-based rather than history-backed.
@@ -47,14 +54,19 @@ export class AndroidBackButtonService {
       return;
     }
 
-    // 2. An overlay that pushed a history state is open → let its popstate
+    // 2. Task context menus are CDK overlays without a history entry.
+    if (this._closeTaskContextMenu()) {
+      return;
+    }
+
+    // 3. An overlay that pushed a history state is open → let its popstate
     //    listener close it.
     if (this._isHistoryOverlayOpen()) {
       this._historyBack();
       return;
     }
 
-    // 3. A modal dialog without its own history state is open → dismiss the
+    // 4. A modal dialog without its own history state is open → dismiss the
     //    topmost one instead of navigating/minimizing underneath it. A dialog
     //    that opted out of dismissal (`disableClose`) swallows the back press,
     //    mirroring its escape-key behavior. History-backed dialogs (e.g.
@@ -67,13 +79,21 @@ export class AndroidBackButtonService {
       return;
     }
 
-    // 4. Store-backed layout popups do not push history state or open a
+    // 5. Store-backed layout popups do not push history state or open a
     //    MatDialog, so close them before falling through to navigation/exit.
     if (this._closeStoreBackedPopup()) {
       return;
     }
 
-    // 5. Not a top-level destination (context sub-page, settings, search, …)
+    // 5b. A task multi-selection (or touch selection mode) has no history
+    //     entry and sits below every dialog, overlay and popup; back leaves
+    //     it before anything navigates away.
+    if (this._taskMultiSelectService.isSelecting()) {
+      this._taskMultiSelectService.clear();
+      return;
+    }
+
+    // 6. Not a top-level destination (context sub-page, settings, search, …)
     //    → navigate up via the history stack as before.
     const currentUrl = this._router.url;
     if (!this._isTopLevelDestination(currentUrl)) {
@@ -85,10 +105,17 @@ export class AndroidBackButtonService {
       return;
     }
 
-    // 6. A top-level destination → pop to the start destination, or exit if
+    // 7. A top-level destination → pop to the start destination, or exit if
     //    already there.
     const startUrl = this._getStartPageUrl();
-    if (this._pathOf(currentUrl) === this._pathOf(startUrl)) {
+    const currentPath = this._pathOf(currentUrl);
+    const startPath = this._pathOf(startUrl);
+    if (
+      currentPath === startPath ||
+      // The views start page `/boards` opens the last view, `/boards/<id>`:
+      // popping to `/boards` would land on the same view and never exit.
+      (startPath === '/boards' && /^\/boards\/[^/]+$/.test(currentPath))
+    ) {
       this._minimizeApp();
     } else {
       this._router.navigateByUrl(startUrl, { replaceUrl: true });
@@ -107,6 +134,16 @@ export class AndroidBackButtonService {
     }
 
     return false;
+  }
+
+  private _closeTaskContextMenu(): boolean {
+    const close = this._taskFocusService.closeActiveTaskContextMenu();
+    if (!close) {
+      return false;
+    }
+
+    close();
+    return true;
   }
 
   private _isHistoryOverlayOpen(): boolean {
@@ -130,7 +167,9 @@ export class AndroidBackButtonService {
     const path = this._pathOf(url);
     return (
       /^\/(?:tag|project)\/[^/]+\/tasks$/.test(path) ||
-      ['/planner', '/schedule', '/boards', '/habits'].includes(path)
+      // `/boards` redirects to `/boards/<id>`, and each view is its own page.
+      /^\/boards(?:\/[^/]+)?$/.test(path) ||
+      ['/planner', '/schedule', '/habits'].includes(path)
     );
   }
 
@@ -141,7 +180,14 @@ export class AndroidBackButtonService {
    * to Today.
    */
   private _getStartPageUrl(): string {
-    const startPage = this._globalConfigService.misc()?.defaultStartPage;
+    const storedStartPage = this._globalConfigService.misc()?.defaultStartPage;
+    const viewId = getStartPageViewId(storedStartPage);
+    // A deleted start view redirects to the last opened view; resolve it as
+    // the generic Views start page so back still exits from there.
+    const startPage =
+      viewId && !this._allBoards().some((board) => board.id === viewId)
+        ? DefaultStartPage.Boards
+        : storedStartPage;
     const startProject =
       typeof startPage === 'string'
         ? this._allProjects().find((project) => project.id === startPage)

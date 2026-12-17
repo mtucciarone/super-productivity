@@ -53,14 +53,22 @@ export interface DownloadResultBase {
   snapshotVectorClock?: VectorClock;
   /**
    * True when operations were downloaded AND ALL of them have isPayloadEncrypted: false.
-   * This indicates another client disabled encryption. The receiving client should
-   * update its local config to match (isEncryptionEnabled: false, encryptKey: undefined).
+   * This may indicate another client disabled encryption, but the signal is remotely
+   * controllable. Callers may warn; they must never disable local encryption automatically.
    *
    * False/undefined when:
    * - No operations were downloaded (cannot determine encryption state)
    * - Any operation has isPayloadEncrypted: true (server still has encrypted data)
    */
   serverHasOnlyUnencryptedData?: boolean;
+  /**
+   * #9256: set when the run kept the ops decrypted before a page that failed to
+   * decrypt (`keepDecryptedPrefix`). `newOps` and `latestServerSeq` then cover
+   * only that prefix; the caller applies them, persists the cursor, and then
+   * throws this error so the same sync cycle reports the failure — unless the
+   * cycle's outcome supersedes it (`isKeptPrefixDecryptErrorSuperseded`).
+   */
+  decryptErrorAfterKeptPrefix?: Error;
 }
 
 export interface DownloadUnavailableResult extends Omit<
@@ -98,12 +106,18 @@ export interface FileSnapshotDownloadResult extends DownloadResultBase {
    * with file providers that expose a fully current snapshot.
    */
   snapshotAppliedOpIds?: string[];
+  /** See `FileSnapshotOpDownloadResponse.ownUploadsMissing` (#10916). */
+  ownUploadsMissing?: boolean;
+  /** See `FileSnapshotOpDownloadResponse.snapshotExtendsLastSeen` (#10972). */
+  snapshotExtendsLastSeen?: boolean;
 }
 
 export type DownloadResult =
   | DownloadUnavailableResult
   | SuperSyncDownloadResult
   | FileSnapshotDownloadResult;
+
+export type SuccessfulDownloadResult = Exclude<DownloadResult, DownloadUnavailableResult>;
 
 /**
  * Result of an upload operation. May contain piggybacked operations
@@ -121,19 +135,8 @@ export interface UploadResult {
    * deferred until the caller has resolved and applied piggybacked operations.
    */
   pendingAcknowledgementSeqs?: number[];
-  /**
-   * Number of local-win update ops created during LWW conflict resolution.
-   * These ops need to be uploaded to propagate local state to other clients.
-   * Set by OperationLogSyncService.uploadPendingOps after processing piggybacked ops.
-   */
-  localWinOpsCreated?: number;
-  /**
-   * Number of operations that were permanently rejected (validation errors, etc.).
-   * Transient errors (INTERNAL_ERROR) and resolved conflicts (CONFLICT_CONCURRENT)
-   * are NOT counted here. Only operations that will never sync successfully.
-   * Set by OperationLogSyncService.uploadPendingOps from RejectedOpsHandlerService.
-   */
-  permanentRejectionCount?: number;
+  /** Verified server originals to restore atomically with deferred acknowledgement. */
+  pendingAcknowledgementOriginals?: ReadonlyMap<string, Operation>;
   /**
    * True when piggybacked ops were limited (more ops exist on server).
    * Caller should trigger a download to get the remaining operations.
@@ -141,19 +144,14 @@ export interface UploadResult {
   hasMorePiggyback?: boolean;
   /**
    * True when piggybacked operations were received AND ALL of them have isPayloadEncrypted: false.
-   * This indicates another client disabled encryption. The receiving client should
-   * update its local config to match (isEncryptionEnabled: false, encryptKey: undefined).
+   * This may indicate another client disabled encryption, but the signal is remotely
+   * controllable. Callers may warn; they must never disable local encryption automatically.
    *
    * False/undefined when:
    * - No piggybacked operations were received (cannot determine encryption state)
    * - Any piggybacked operation has isPayloadEncrypted: true (server still has encrypted data)
    */
   piggybackHasOnlyUnencryptedData?: boolean;
-  /**
-   * True when upload was cancelled due to piggybacked SYNC_IMPORT conflict dialog.
-   * Callers should skip post-upload logic (LWW re-upload, IN_SYNC status).
-   */
-  cancelled?: boolean;
   /**
    * The lastServerSeq value the caller must persist via setLastServerSeq AFTER it has
    * applied the piggybacked ops (processRemoteOps). Only set when piggybacked ops were
@@ -180,6 +178,13 @@ export interface UploadResult {
    * A newer successful full-state operation clears the barrier.
    */
   blockedByRejectedFullState?: boolean;
+  /**
+   * True when a full-state operation (SYNC_IMPORT / BACKUP_IMPORT) failed with a
+   * retryable error, so it — and every pending op after it — stayed local for the
+   * next sync. Nothing reached the server, so the caller must not claim IN_SYNC.
+   * Distinct from `blockedByRejectedFullState`, which is a permanent rejection.
+   */
+  fullStateUploadDeferred?: boolean;
 }
 
 /**
@@ -222,13 +227,6 @@ export interface UploadOptions {
    * When SYNC_IMPORT is uploaded, piggybacked ops are irrelevant anyway as they'll be superseded.
    */
   skipPiggybackProcessing?: boolean;
-
-  /**
-   * If true, skip the server migration check (which downloads ops to verify server state).
-   * Used for force upload scenarios where we're intentionally overwriting remote data.
-   * Without this, the download would fail with DecryptError when password has changed.
-   */
-  skipServerMigrationCheck?: boolean;
 }
 
 /**
@@ -259,6 +257,8 @@ export type DownloadResultForRejection =
  */
 export type DownloadCallback = (options?: {
   forceFromSeq0?: boolean;
+  /** See `isReDeliveryRetry` on `OperationLogDownloadService.downloadRemoteOps`. */
+  isReDeliveryRetry?: boolean;
   /** Local full-state boundaries to ignore while processing this recovery download. */
   ignoredLocalFullStateOpIds?: string[];
 }) => Promise<DownloadResultForRejection>;
@@ -278,8 +278,29 @@ export type DownloadCallback = (options?: {
  */
 export type DownloadOutcome =
   | {
-      /** Server was empty/reset — a SYNC_IMPORT was created. Caller must upload. */
+      /**
+       * Server was empty/reset — a SYNC_IMPORT was created (or an unsynced
+       * SERVER_MIGRATION import was already pending). Caller must upload.
+       */
       kind: 'server_migration_handled';
+    }
+  | {
+      /**
+       * Seeding ran but nothing shipped the local state, so the caller must
+       * skip this cycle's upload — accepting the client's ordinary ops would
+       * settle it onto a server that lacks the base state they reference: for a
+       * fresh / never-synced genesis client hasSyncedOps() would flip and strand
+       * its state for good (#9921); for a synced client on a reset server
+       * lastServerSeq would advance and the migration check would never fire
+       * again (#9932). The next cycle re-downloads and re-evaluates.
+       *
+       * Not every skip reaches here. On the server-reset branch only a genuine
+       * failure to ship existing state does (validation failed, no client id).
+       * A server that is no longer empty means someone seeded it, so a base
+       * state exists and the ordinary upload proceeds; blocking it there would
+       * strand the cycle with the client's ops still pending (#9932).
+       */
+      kind: 'server_migration_skipped';
     }
   | {
       /** No new operations on server. */
@@ -336,6 +357,8 @@ export type UploadOutcome =
       encryptionRequiredKeyMissing?: boolean;
       /** Pending ops depend on an explicit full-state baseline the server rejected. */
       blockedByRejectedFullState?: boolean;
+      /** A full-state op hit a retryable server error; nothing was uploaded this round. */
+      fullStateUploadDeferred?: boolean;
     }
   | {
       /** User cancelled a piggybacked SYNC_IMPORT conflict dialog. */

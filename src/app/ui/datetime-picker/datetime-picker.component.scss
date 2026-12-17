@@ -51,11 +51,18 @@
   }
 
   ::ng-deep {
-    // A 6-row month needs ~353px (40px header + ~313px month view); the previous
-    // 400px left ~47px of dead space between the grid and the time input. 360px
-    // fits the tallest month with a small buffer and no clipping.
+    // Reserve enough room for a 6-row month at every supported picker width while
+    // keeping the dialog height stable as users navigate between months (#6556,
+    // #9397, #9452). Material calendar rows grow with the picker's width.
     mat-calendar {
-      height: 360px;
+      height: auto;
+      min-height: 416px;
+      aspect-ratio: 25 / 26;
+      // The min-height transfers through the aspect-ratio into a ~400px
+      // intrinsic width, which forces horizontal scrolling in dialogs narrower
+      // than that (360–390px phones). Cap the width; min-height still reserves
+      // the 6-row height on its own.
+      max-width: 100%;
     }
 
     .mat-calendar-header {
@@ -110,24 +117,15 @@
 }
 
 .quick-access {
-  display: flex;
-  justify-content: space-evenly;
-  @include extraBorder('-bottom');
-  height: 48px;
+  @include quickAccessRow;
+}
 
-  > button {
-    height: 48px;
-    flex-grow: 1;
-    border-radius: var(--card-border-radius) !important;
+.quick-access-btn {
+  @include quickAccessBtn(var(--calendar-hover-bg));
+}
 
-    ::ng-deep .mat-mdc-button-persistent-ripple {
-      border-radius: var(--card-border-radius) !important;
-    }
-  }
-
-  button + button {
-    @include extraBorder('-left');
-  }
+.quick-access-label {
+  @include quickAccessLabel;
 }
 
 :host ::ng-deep mat-month-view .mat-calendar-body-today {
@@ -180,7 +178,7 @@
 .form-ctrl-wrapper {
   // No bottom margin: each field already carries ~16px of trailing space, which
   // matches the gap between the stacked fields. Adding a bottom margin here would
-  // double it, leaving whatever follows (repeat button, dialog actions) sitting
+  // double it, leaving whatever follows (e.g. dialog actions) sitting
   // twice as far from the inputs as the inputs sit from each other.
   margin: 0 var(--s2);
   display: flex;
@@ -188,6 +186,26 @@
 
   mat-form-field {
     width: 100%;
+  }
+
+  // Projected controls (see the timeRowEnd slot) size themselves: emulated
+  // encapsulation keeps these styles from reaching them. The row wraps once the
+  // time field would drop below a readable width.
+  .time-row {
+    // Two inputs side by side have a wide natural width; left to it they widen
+    // the dialog surface past the host's max-width, leaving an empty strip on
+    // the right. The row just fills whatever width the rest of the dialog sets
+    // (widening it would also grow the calendar's height).
+    contain: inline-size;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    column-gap: var(--s);
+
+    .time-form-field {
+      flex: 1 1 180px;
+      width: auto;
+    }
   }
 
   .time-clear-btn {

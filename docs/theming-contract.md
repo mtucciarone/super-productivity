@@ -4,7 +4,7 @@ Public contract for authoring custom themes for Super Productivity. This documen
 
 ## TL;DR
 
-Drop a CSS file with at minimum these four declarations into Settings → Theme → "Install theme…":
+Drop a CSS file with at minimum these four declarations into Settings → Theme → "Install theme":
 
 ```css
 body {
@@ -53,17 +53,20 @@ If any of these are missing, the validator emits a warning listing the token nam
 
 ## Optional tokens
 
-| Token                    | What it controls                          | Default        |
-| ------------------------ | ----------------------------------------- | -------------- |
-| `--state-hover-alpha`    | Hover overlay opacity                     | `0.06`         |
-| `--state-focus-alpha`    | Focus overlay opacity                     | `0.10`         |
-| `--state-pressed-alpha`  | Active/pressed overlay opacity            | `0.14`         |
-| `--state-selected-alpha` | Selected-row overlay opacity              | `0.10`         |
-| `--state-disabled-alpha` | Disabled element opacity                  | `0.40`         |
-| `--focus-ring`           | Focus-ring color (defaults to `--brand`). | `var(--brand)` |
-| `--system-surface`       | Native Android system-bar backdrop.       | `var(--bg)`    |
+| Token                    | What it controls                                       | Default                                                                           |
+| ------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| `--state-hover-alpha`    | Hover overlay opacity                                  | `0.06`                                                                            |
+| `--state-focus-alpha`    | Focus overlay opacity                                  | `0.10`                                                                            |
+| `--state-pressed-alpha`  | Active/pressed overlay opacity                         | `0.14`                                                                            |
+| `--state-selected-alpha` | Selected-row overlay opacity                           | `0.10`                                                                            |
+| `--state-disabled-alpha` | Disabled element opacity                               | `0.40`                                                                            |
+| `--focus-ring`           | Focus-ring color (defaults to `--brand`).              | `var(--brand)`                                                                    |
+| `--system-surface`       | Native Android system-bar backdrop.                    | `var(--bg)`                                                                       |
+| `--surface-floating`     | Dialog, menu, select-panel and date-picker background. | `--surface-2` in light; `--surface-2` lifted 7% toward `--ink-on-channel` in dark |
 
 These are **alpha scalars** (or single colors), not rgba colors. The base composes them with `--ink-on-channel` to produce the actual overlay color, so a theme tuning `--state-hover-alpha` to `0.10` automatically gets a stronger hover in both light and dark modes.
+
+`--surface-floating` is derived from the two required tokens, so a theme gets a matching popover surface without declaring one. Declare it only to give floating layers a colour of their own, under `body` and `body.isDarkTheme` like any primitive. Snack bars and tooltips are not covered: they stay a dark chip in both modes.
 
 `--system-surface` must resolve to an opaque `#rgb`, `#rrggbb`, or integer-channel `rgb(...)` color without alpha. Transparent values, percentage channels, and gradients fall back to the Default-theme surface because Android's native color parser cannot use them.
 
@@ -121,7 +124,7 @@ The validator's warning pass is **presence-only** in v1: it does not parse selec
 1. Pick the closest shipped theme as a starting point: `src/assets/themes/{arc,catppuccin-mocha,cybr,dark-base,dracula,everforest,glass,lines,liquid-glass,nord-polar-night,nord-snow-storm,plainspace,rainbow,velvet,zen}.css`.
 2. Copy it to a new file. Rename `.css` to whatever you want — the picker uses the filename slug as the theme id.
 3. Edit the primitive declarations under `body` and `body.isDarkTheme`. Start with `--surface-1`, `--surface-2`, `--ink`, `--ink-on-channel`. Leave everything else default.
-4. Drop the file into Settings → Theme → "Install theme…". The file lives in IndexedDB; nothing leaves your machine.
+4. Drop the file into Settings → Theme → "Install theme". The file lives in IndexedDB; nothing leaves your machine.
 
 ## Examples
 

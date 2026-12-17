@@ -1,14 +1,16 @@
 import { effect, inject, Injectable, Injector } from '@angular/core';
-import { ImexViewService } from '../../imex/imex-meta/imex-view.service';
 import { TranslateService } from '@ngx-translate/core';
 import { LocalBackupService } from '../../imex/local-backup/local-backup.service';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { GlobalConfigService } from '../../features/config/global-config.service';
 import { SnackService } from '../snack/snack.service';
 import { PluginService } from '../../plugins/plugin.service';
 import { SyncWrapperService } from '../../imex/sync/sync-wrapper.service';
 import { BannerService } from '../banner/banner.service';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { UiHelperService } from '../../features/ui-helper/ui-helper.service';
 import { ChromeExtensionInterfaceService } from '../chrome-extension-interface/chrome-extension-interface.service';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { ProjectService } from '../../features/project/project.service';
 import { IS_ELECTRON } from '../../app.constants';
 import { Log } from '../log';
@@ -16,27 +18,38 @@ import { T } from '../../t.const';
 import { OperationLogStoreService } from '../../op-log/persistence/operation-log-store.service';
 import { OperationLogSyncService } from '../../op-log/sync/operation-log-sync.service';
 import { LegacyPfDbService } from '../persistence/legacy-pf-db.service';
+import { LegacySupDbService } from '../persistence/legacy-sup-db.service';
+import { confirmDialog } from '../../util/native-dialogs';
+import { download } from '../../util/download';
 import { BannerId } from '../banner/banner.model';
 import { isOnline$ } from '../../util/is-online';
 import { LS } from '../persistence/storage-keys.const';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { RatePromptService } from '../../features/dialog-please-rate/rate-prompt.service';
 import { map, switchMap, take } from 'rxjs/operators';
 import { combineLatest } from 'rxjs';
 import { Store } from '@ngrx/store';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { selectSyncConfig } from '../../features/config/store/global-config.reducer';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { selectEnabledIssueProviders } from '../../features/issue/store/issue-provider.selectors';
-import { SyncProviderId } from '../../op-log/sync-providers/provider.const';
+import { isInternetNeeded } from './needs-internet.util';
 import { IPC } from '../../../../electron/shared-with-frontend/ipc-events.const';
 import { environment } from '../../../environments/environment';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { TrackingReminderService } from '../../features/tracking-reminder/tracking-reminder.service';
 import { CapacitorPlatformService } from '../platform/capacitor-platform.service';
 import { alertDialog } from '../../util/native-dialogs';
 import { DataInitStateService } from '../data-init/data-init-state.service';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { OnboardingHintService } from '../../features/onboarding/onboarding-hint.service';
-import { LocalRestApiHandlerService } from '../electron/local-rest-api-handler.service';
+import { LocalRestApiRouterService } from '../electron/local-rest-api-router.service';
 import { CustomThemeService } from '../theme/custom-theme.service';
 import { UpdateCheckService } from '../update-check/update-check.service';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { JiraElectronBridgeService } from '../../features/issue/providers/jira/jira-electron-bridge.service';
+import { MatDialog } from '@angular/material/dialog';
+import { openSyncSettingsDialog } from '../../imex/sync/open-sync-settings-dialog';
 
 const w = window as Window & { productivityTips?: string[][]; randomIndex?: number };
 
@@ -55,7 +68,6 @@ const APPLY_THEME_TIMEOUT_MS = 500;
   providedIn: 'root',
 })
 export class StartupService {
-  private _imexMetaService = inject(ImexViewService);
   private _translateService = inject(TranslateService);
   private _localBackupService = inject(LocalBackupService);
   private _globalConfigService = inject(GlobalConfigService);
@@ -71,12 +83,14 @@ export class StartupService {
   private _updateCheckService = inject(UpdateCheckService);
   private _opLogStore = inject(OperationLogStoreService);
   private _legacyPfDb = inject(LegacyPfDbService);
+  private _legacySupDb = inject(LegacySupDbService);
   private _store = inject(Store);
   private _platformService = inject(CapacitorPlatformService);
   private _dataInitStateService = inject(DataInitStateService);
   private _injector = inject(Injector);
   private _customThemeService = inject(CustomThemeService);
   private _jiraElectronBridge = inject(JiraElectronBridgeService);
+  private _matDialog = inject(MatDialog);
 
   constructor() {
     // Claim the privileged Jira IPC capability here, in trusted startup code,
@@ -104,6 +118,7 @@ export class StartupService {
             type: 'ERROR',
             isSkipTranslate: true,
           });
+          // eslint-disable-next-line local-rules/no-user-content-in-logs -- grandfathered log baseline (2026-09), not yet triaged
           Log.err(data);
         });
       });
@@ -185,7 +200,7 @@ export class StartupService {
     }, DEFERRED_INIT_DELAY_MS);
 
     if (IS_ELECTRON) {
-      this._injector.get(LocalRestApiHandlerService).init();
+      this._injector.get(LocalRestApiRouterService).init();
 
       window.ea.on(IPC.TRANSFER_SETTINGS_REQUESTED, () =>
         this._sendCurrentSettingsToElectronAfterDataLoad(),
@@ -227,48 +242,86 @@ export class StartupService {
   }
 
   private async _initBackups(): Promise<void> {
-    // if completely fresh instance check for local backups
     // Local backups are available on Electron and native mobile (iOS/Android)
-    if (IS_ELECTRON || this._platformService.isNative) {
-      const stateCache = await this._opLogStore.loadStateCache();
+    const hasLocalBackups = IS_ELECTRON || this._platformService.isNative;
+    // #7901: only consider a restore on a genuinely blank store (fresh install /
+    // evicted storage): an empty op-log AND no state cache. A null state cache
+    // alone just means "no snapshot saved yet" — the op-log may still hold real
+    // operations the hydrator is concurrently replaying. Restoring then would be
+    // unnecessary (the hydrator loads that data) and would race the hydrator's
+    // replay against importCompleteBackup's destructive op-log replacement.
+    // The cheap one-row op-log probe runs first, so a store with data (every
+    // normal boot, now on the web too) never reads the full state snapshot here.
+    const lastSeq = await this._opLogStore.getLastSeq();
+    if (lastSeq === 0) {
       // If no state cache exists, check if this is truly a fresh instance
       // or if there's legacy v16 data waiting to be migrated
+      const stateCache = await this._opLogStore.loadStateCache();
       if (!stateCache) {
-        // #7901: only consider a backup restore when the op-log is ALSO empty. A
-        // null state cache alone just means "no snapshot saved yet" — the op-log
-        // may still hold real operations the hydrator is concurrently replaying.
-        // Restoring then would be unnecessary (the hydrator loads that data) and
-        // would race the hydrator's replay against importCompleteBackup's
-        // destructive op-log replacement. Gating on an empty op-log restricts
-        // restore to a genuinely blank store (fresh install / evicted storage),
-        // where the hydrator has nothing to replay.
-        const lastSeq = await this._opLogStore.getLastSeq();
-        if (lastSeq === 0) {
-          // Check for legacy data - if it exists, don't show restore dialog
-          // The migration service will handle the legacy data
-          let hasLegacyData = false;
-          try {
-            hasLegacyData = await this._legacyPfDb.hasUsableEntityData();
-          } catch (e) {
-            // If legacy check fails, it means the database exists but can't be read
-            // The migration service will handle this error properly
-            Log.warn(
-              'StartupService: Legacy data check failed, skipping backup prompt',
-              e,
-            );
-            hasLegacyData = true; // Assume there might be data, don't show backup dialog
-          }
+        // Check for legacy data - if it exists, don't show restore dialog
+        // The migration service will handle the legacy data
+        let hasLegacyData = false;
+        try {
+          hasLegacyData = await this._legacyPfDb.hasUsableEntityData();
+        } catch (e) {
+          // If legacy check fails, it means the database exists but can't be read
+          // The migration service will handle this error properly
+          Log.warn('StartupService: Legacy data check failed, skipping backup prompt', e);
+          hasLegacyData = true; // Assume there might be data, don't show backup dialog
+        }
 
-          // Only offer to restore from backup if this is truly a fresh install
-          // (no state cache, no op-log, and no legacy data)
-          if (!hasLegacyData) {
+        // Only offer to restore if this is truly a fresh install
+        // (no state cache, no op-log, and no legacy data)
+        if (!hasLegacyData) {
+          const didImportPreV13Data = await this._offerPreV13DataImport();
+          if (!didImportPreV13Data && hasLocalBackups) {
             await this._localBackupService.askForFileStoreBackupIfAvailable();
           }
         }
       }
+    }
+    if (hasLocalBackups) {
       // trigger backup init after
       this._localBackupService.init();
     }
+  }
+
+  /**
+   * #7345: a profile that jumps from v12 or older straight to v17+ boots blank,
+   * because the `SUP` → `pf` migration that v13–v16 ran is gone. Its data is
+   * still on disk; offer it through the regular backup import, after saving a
+   * copy. Same blank-store precondition as the backup restore above.
+   */
+  private async _offerPreV13DataImport(): Promise<boolean> {
+    let legacyData: Record<string, unknown> | null;
+    try {
+      legacyData = await this._legacySupDb.loadUnmigratedData();
+    } catch (e) {
+      Log.err('StartupService: pre-v13 data check failed', e);
+      return false;
+    }
+    if (!legacyData) {
+      return false;
+    }
+    const idCount = (slice: unknown): number => {
+      const ids = (slice as { ids?: unknown } | undefined)?.ids;
+      return Array.isArray(ids) ? ids.length : 0;
+    };
+    const msg = this._translateService.instant(T.MIGRATE.C_IMPORT_PRE_V13_DATA, {
+      tasks: idCount(legacyData.task) + idCount(legacyData.taskArchive),
+      projects: idCount(legacyData.project),
+    });
+    if (!confirmDialog(msg)) {
+      Log.log('StartupService: pre-v13 data import declined');
+      return false;
+    }
+    const legacyDataStr = JSON.stringify(legacyData);
+    try {
+      await download('sp-pre-v13-data.json', legacyDataStr);
+    } catch (e) {
+      Log.err('StartupService: pre-v13 data download failed', e);
+    }
+    return this._localBackupService.restoreBackupStr(legacyDataStr);
   }
 
   /**
@@ -377,13 +430,9 @@ export class StartupService {
       this._store.select(selectSyncConfig),
       this._store.select(selectEnabledIssueProviders),
     ]).pipe(
-      map(([syncConfig, enabledIssueProviders]) => {
-        const hasCloudSync =
-          syncConfig.syncProvider !== null &&
-          syncConfig.syncProvider !== SyncProviderId.LocalFile;
-        const hasIssueProviders = enabledIssueProviders.length > 0;
-        return hasCloudSync || hasIssueProviders;
-      }),
+      map(([syncConfig, enabledIssueProviders]) =>
+        isInternetNeeded(syncConfig, enabledIssueProviders.length),
+      ),
     );
 
     combineLatest([isOnline$, needsInternet$]).subscribe(([isOnline, needsInternet]) => {
@@ -416,6 +465,7 @@ export class StartupService {
         }
         return navigator.storage.persist().then((granted) => {
           Log.log('Persistence: persist() resolved', {
+            // eslint-disable-next-line local-rules/no-user-content-in-logs -- grandfathered log baseline (2026-09), not yet triaged
             granted,
             isNative,
             IS_ELECTRON,
@@ -429,7 +479,14 @@ export class StartupService {
             !OnboardingHintService.isOnboardingInProgress()
           ) {
             Log.warn('Persistence not allowed');
-            this._snackService.open({ msg: T.GLOBAL_SNACK.PERSISTENCE_DISALLOWED });
+            // WARNING keeps it up long enough to read and reach the action.
+            this._snackService.open({
+              type: 'WARNING',
+              msg: T.GLOBAL_SNACK.PERSISTENCE_DISALLOWED,
+              actionStr: T.GLOBAL_SNACK.PERSISTENCE_DISALLOWED_SET_UP_SYNC,
+              actionFn: () =>
+                openSyncSettingsDialog(this._matDialog, this._globalConfigService.sync()),
+            });
           }
         });
       })
@@ -455,6 +512,7 @@ export class StartupService {
           const usageInMib = Math.round(u / (1024 * 1024));
           const quotaInMib = Math.round(q / (1024 * 1024));
           const details = `${usageInMib} out of ${quotaInMib} MiB used (${percentUsed}%)`;
+          // eslint-disable-next-line local-rules/no-user-content-in-logs -- grandfathered log baseline (2026-09), not yet triaged
           Log.log(details);
           if (quotaInMib - usageInMib <= 333) {
             alertDialog(

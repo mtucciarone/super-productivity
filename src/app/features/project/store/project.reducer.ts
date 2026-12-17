@@ -1,4 +1,4 @@
-import { createEntityAdapter, EntityAdapter, Update } from '@ngrx/entity';
+import { createEntityAdapter, EntityAdapter } from '@ngrx/entity';
 import { Project, ProjectState } from '../project.model';
 import { createFeatureSelector, createReducer, on } from '@ngrx/store';
 import {
@@ -12,7 +12,11 @@ import {
   moveTaskToTopInTodayList,
   moveTaskUpInTodayList,
 } from '../../work-context/store/work-context-meta.actions';
-import { moveItemAfterAnchor } from '../../work-context/store/work-context-meta.helper';
+import {
+  moveItemAfterAnchor,
+  moveUndoneTaskDownInList,
+  moveUndoneTaskUpInList,
+} from '../../work-context/store/work-context-meta.helper';
 import {
   arrayMoveLeftUntil,
   arrayMoveRightUntil,
@@ -22,7 +26,6 @@ import {
 import { filterOutId } from '../../../util/filter-out-id';
 
 import { loadAllData } from '../../../root-store/meta/load-all-data.action';
-import { devError } from '../../../util/dev-error';
 import {
   addProject,
   addProjects,
@@ -356,16 +359,16 @@ export const projectReducer = createReducer<ProjectState>(
 
   on(
     moveTaskUpInTodayList,
-    (state, { taskId, workContextType, workContextId, doneTaskIds }) => {
+    (state, { taskId, workContextType, workContextId, doneTaskIds: undoneTaskIds }) => {
       return workContextType === WORK_CONTEXT_TYPE
         ? projectAdapter.updateOne(
             {
               id: workContextId,
               changes: {
-                taskIds: arrayMoveLeftUntil(
+                taskIds: moveUndoneTaskUpInList(
                   (state.entities[workContextId] as Project).taskIds,
                   taskId,
-                  (id) => !doneTaskIds.includes(id),
+                  undoneTaskIds,
                 ),
               },
             },
@@ -377,16 +380,16 @@ export const projectReducer = createReducer<ProjectState>(
 
   on(
     moveTaskDownInTodayList,
-    (state, { taskId, workContextType, workContextId, doneTaskIds }) => {
+    (state, { taskId, workContextType, workContextId, doneTaskIds: undoneTaskIds }) => {
       return workContextType === WORK_CONTEXT_TYPE
         ? projectAdapter.updateOne(
             {
               id: workContextId,
               changes: {
-                taskIds: arrayMoveRightUntil(
+                taskIds: moveUndoneTaskDownInList(
                   (state.entities[workContextId] as Project).taskIds,
                   taskId,
-                  (id) => !doneTaskIds.includes(id),
+                  undoneTaskIds,
                 ),
               },
             },
@@ -432,7 +435,7 @@ export const projectReducer = createReducer<ProjectState>(
 
   on(
     moveProjectTaskUpInBacklogList,
-    (state, { taskId, workContextId, doneBacklogTaskIds }) => {
+    (state, { taskId, workContextId, doneBacklogTaskIds: undoneBacklogTaskIds }) => {
       return projectAdapter.updateOne(
         {
           id: workContextId,
@@ -440,7 +443,7 @@ export const projectReducer = createReducer<ProjectState>(
             backlogTaskIds: arrayMoveLeftUntil(
               (state.entities[workContextId] as Project).backlogTaskIds,
               taskId,
-              (id) => !doneBacklogTaskIds.includes(id),
+              (id) => !undoneBacklogTaskIds.includes(id),
             ),
           },
         },
@@ -451,7 +454,7 @@ export const projectReducer = createReducer<ProjectState>(
 
   on(
     moveProjectTaskDownInBacklogList,
-    (state, { taskId, workContextId, doneBacklogTaskIds }) => {
+    (state, { taskId, workContextId, doneBacklogTaskIds: undoneBacklogTaskIds }) => {
       return projectAdapter.updateOne(
         {
           id: workContextId,
@@ -459,7 +462,7 @@ export const projectReducer = createReducer<ProjectState>(
             backlogTaskIds: arrayMoveRightUntil(
               (state.entities[workContextId] as Project).backlogTaskIds,
               taskId,
-              (id) => !doneBacklogTaskIds.includes(id),
+              (id) => !undoneBacklogTaskIds.includes(id),
             ),
           },
         },
@@ -468,23 +471,20 @@ export const projectReducer = createReducer<ProjectState>(
     },
   ),
 
-  on(
-    moveProjectTaskToTopInBacklogList,
-    (state, { taskId, workContextId, doneBacklogTaskIds }) => {
-      return projectAdapter.updateOne(
-        {
-          id: workContextId,
-          changes: {
-            backlogTaskIds: arrayMoveToStart(
-              (state.entities[workContextId] as Project).backlogTaskIds,
-              taskId,
-            ),
-          },
+  on(moveProjectTaskToTopInBacklogList, (state, { taskId, workContextId }) => {
+    return projectAdapter.updateOne(
+      {
+        id: workContextId,
+        changes: {
+          backlogTaskIds: arrayMoveToStart(
+            (state.entities[workContextId] as Project).backlogTaskIds,
+            taskId,
+          ),
         },
-        state,
-      );
-    },
-  ),
+      },
+      state,
+    );
+  }),
 
   on(moveProjectTaskToBottomInBacklogList, (state, { taskId, workContextId }) => {
     return projectAdapter.updateOne(
@@ -575,52 +575,42 @@ export const projectReducer = createReducer<ProjectState>(
       : state,
   ),
 
-  on(updateNoteOrder, (state, { ids, activeContextType, activeContextId }) =>
-    activeContextType === WorkContextType.PROJECT
+  on(updateNoteOrder, (state, { ids, activeContextType, activeContextId }) => {
+    const project = state.entities[activeContextId as string];
+    return activeContextType === WorkContextType.PROJECT && project
       ? projectAdapter.updateOne(
           {
-            id: activeContextId as string,
+            id: project.id,
+            // A reorder changes positions, not membership (as for Today): a
+            // remote order must neither bring back a note this device deleted
+            // or moved away, nor drop one it added meanwhile (#10377).
             changes: {
-              noteIds: ids,
+              noteIds: [
+                ...project.noteIds.filter((id) => !ids.includes(id)),
+                ...ids.filter((id) => project.noteIds.includes(id)),
+              ],
             },
           },
           state,
         )
-      : state,
-  ),
+      : state;
+  }),
 
   // Task Actions
   // ------------
 
   on(moveNoteToOtherProject, (state, { note, targetProjectId }) => {
-    const srcProjectId = note.projectId;
-    const updates: Update<Project>[] = [];
-
-    if (srcProjectId === targetProjectId) {
-      devError('Moving task from same project to same project.');
-      return state;
-    }
-
-    if (srcProjectId) {
-      updates.push({
-        id: srcProjectId,
-        changes: {
-          noteIds: (state.entities[srcProjectId] as Project).noteIds.filter(
-            (id) => id !== note.id,
-          ),
-        },
-      });
-    }
-    if (targetProjectId) {
-      updates.push({
-        id: targetProjectId,
-        changes: {
-          noteIds: [...(state.entities[targetProjectId] as Project).noteIds, note.id],
-        },
-      });
-    }
-
-    return projectAdapter.updateMany(updates, state);
+    // A deleted target is re-homed to the Inbox before it gets here (#10744).
+    if (!state.entities[targetProjectId]) return state;
+    // Taken out of whichever list holds the note, not the payload's source: a
+    // re-homed note is no longer where its mover saw it. Appended last even
+    // within one project, where a delete replayed after the move puts it too.
+    return projectAdapter.map((project) => {
+      const isTarget = project.id === targetProjectId;
+      if (!isTarget && !project.noteIds.includes(note.id)) return project;
+      const noteIds = project.noteIds.filter((id) => id !== note.id);
+      return { ...project, noteIds: isTarget ? [...noteIds, note.id] : noteIds };
+    }, state);
   }),
   on(moveAllProjectBacklogTasksToRegularList, (state, { projectId }) => {
     const project = state.entities[projectId] as Project;

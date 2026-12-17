@@ -18,11 +18,8 @@ import { ConflictResolutionService } from './conflict-resolution.service';
 import { ValidateStateService } from '../validation/validate-state.service';
 import { SyncSessionValidationService } from './sync-session-validation.service';
 import { VectorClockService } from './vector-clock.service';
-import {
-  MIN_SUPPORTED_SCHEMA_VERSION,
-  SchemaMigrationService,
-  getOperationSchemaVersion,
-} from '../persistence/schema-migration.service';
+import { RowlessCatchUpService } from './rowless-catch-up.service';
+import { SchemaMigrationService } from '../persistence/schema-migration.service';
 import { SnackService } from '../../core/snack/snack.service';
 import { T } from '../../t.const';
 import { LOCK_NAMES } from '../core/operation-log.const';
@@ -32,6 +29,8 @@ import { SyncImportFilterService } from './sync-import-filter.service';
 import { OperationWriteFlushService } from './operation-write-flush.service';
 import { processDeferredActionsAfterRemoteApply } from './process-deferred-actions-flush.util';
 import { IncompleteRemoteOperationsError } from '../core/errors/sync-errors';
+import { getRemoteOpBlockReason, RemoteOpBlockReason } from './remote-op-block.util';
+import { RepairSyncContextService } from '../validation/repair-sync-context.service';
 import { selectSyncConfig } from '../../features/config/store/global-config.reducer';
 import {
   applyLocalOnlySyncSettingsToAppData,
@@ -39,6 +38,15 @@ import {
 } from '../../features/config/local-only-sync-settings.util';
 import { HydrationStateService } from '../apply/hydration-state.service';
 import { SyncProviderManager } from '../sync-providers/provider-manager.service';
+import { BackupService } from '../backup/backup.service';
+import { RecoveryPointBannerService } from '../../imex/local-backup/recovery-point-banner.service';
+import { countAllTasks } from '../../imex/local-backup/backup-ring.util';
+import { SupersededOperationResolverService } from './superseded-operation-resolver.service';
+import { reclassifyDominatedTaskPatches } from './time-preserving-task-snapshot.util';
+
+/** The state that ends up applied when a batch carries several full-state ops. */
+const lastFullStateOp = (ops: Operation[]): Operation | undefined =>
+  ops.filter((op) => FULL_STATE_OP_TYPES.has(op.opType)).at(-1);
 
 /**
  * Handles the core pipeline for processing remote operations.
@@ -57,10 +65,12 @@ import { SyncProviderManager } from '../sync-providers/provider-manager.service'
   providedIn: 'root',
 })
 export class RemoteOpsProcessingService {
+  private repairSyncContext = inject(RepairSyncContextService);
   private store = inject(Store);
   private opLogStore = inject(OperationLogStoreService);
   private operationApplier = inject(OperationApplierService);
   private conflictResolutionService = inject(ConflictResolutionService);
+  private supersededOperationResolver = inject(SupersededOperationResolverService);
   private validateStateService = inject(ValidateStateService);
   private sessionValidation = inject(SyncSessionValidationService);
   private vectorClockService = inject(VectorClockService);
@@ -72,6 +82,9 @@ export class RemoteOpsProcessingService {
   private writeFlushService = inject(OperationWriteFlushService);
   private hydrationStateService = inject(HydrationStateService);
   private providerManager = inject(SyncProviderManager);
+  private backupService = inject(BackupService);
+  private recoveryPointBanner = inject(RecoveryPointBannerService);
+  private rowlessCatchUp = inject(RowlessCatchUpService);
   private injector = inject(Injector);
 
   /** Flag to show version-incompatibility warnings only once per session */
@@ -101,6 +114,19 @@ export class RemoteOpsProcessingService {
     options?: {
       skipConflictDetection?: boolean;
       callerHoldsOperationLogLock?: boolean;
+      /**
+       * The caller already captured a pre-replacement recovery point (raw
+       * rebuild / "Use server data"). A second capture here would move the undo
+       * pointer and break that flow's Undo offer.
+       */
+      skipRecoveryPoint?: boolean;
+      /**
+       * Raw rebuild onto default state (USE_REMOTE on an API provider): the
+       * ops are the whole history from seq 0. Lets the client's own leading
+       * genesis op replay as full state (#9863). Never set on the file-provider
+       * snapshot + suffix path, where a snapshot was hydrated first.
+       */
+      isReplayFromEmptyBaseline?: boolean;
       ignoredLocalFullStateOpIds?: readonly string[];
       /**
        * Final full-state conflict check. Runs with the operation-log lock held,
@@ -115,6 +141,8 @@ export class RemoteOpsProcessingService {
        * apply old-epoch ops onto the fresh state.
        */
       fenceEpoch?: number;
+      /** SuperSync can recover receipts if a kept delta was already uploaded. */
+      rebaseKeptTimeDeltas?: boolean;
     },
   ): Promise<{
     localWinOpsCreated: number;
@@ -156,34 +184,16 @@ export class RemoteOpsProcessingService {
     const currentVersion = this.schemaMigrationService.getCurrentVersion();
     const migratedOps: Operation[] = [];
     const droppedEntityIds = new Set<string>();
-    let blockReason:
-      | 'VERSION_UNSUPPORTED'
-      | 'VERSION_TOO_NEW'
-      | 'INVALID_SCHEMA_VERSION'
-      | 'MIGRATION_FAILED' = 'MIGRATION_FAILED';
+    let blockReason: RemoteOpBlockReason = 'MIGRATION_FAILED';
     let blockedOp: Operation | null = null;
 
     for (const op of remoteOps) {
-      let opVersion: number;
-      try {
-        opVersion = getOperationSchemaVersion(op as { schemaVersion?: unknown });
-      } catch {
+      // Shared with the pre-processing prefix cut (conflict gate) so nothing
+      // acts on an op this loop will refuse. Reasons are documented there.
+      const preMigrationBlockReason = getRemoteOpBlockReason(op, currentVersion);
+      if (preMigrationBlockReason !== null) {
         blockedOp = op;
-        blockReason = 'INVALID_SCHEMA_VERSION';
-        break;
-      }
-
-      // Op below minimum supported version: no migration path exists.
-      if (opVersion < MIN_SUPPORTED_SCHEMA_VERSION) {
-        blockedOp = op;
-        blockReason = 'VERSION_UNSUPPORTED';
-        break;
-      }
-
-      // Op from a newer schema version: this client cannot interpret it safely.
-      if (opVersion > currentVersion) {
-        blockedOp = op;
-        blockReason = 'VERSION_TOO_NEW';
+        blockReason = preMigrationBlockReason;
         break;
       }
 
@@ -221,6 +231,12 @@ export class RemoteOpsProcessingService {
           'Processing the batch prefix only; cursor must not advance past this op.',
       );
       this._notifyBlockedOp(blockReason);
+      // A REPAIR minted while applying/validating the prefix must not claim
+      // the downloaded cursor as its causal base: that cursor covers the
+      // blocked suffix, which this client never applied. A falsely causal
+      // REPAIR would be auto-accepted by other devices and would let the
+      // upload path advance this client's cursor past the blocked op.
+      this.repairSyncContext.dropBaseServerSeqForCurrentRun();
     }
 
     if (migratedOps.length === 0) {
@@ -317,10 +333,29 @@ export class RemoteOpsProcessingService {
           ) {
             fullStateApplyResult.blockedByLocalConflict = true;
           } else {
+            // The apply below replaces this device's data wholesale, and under
+            // E2EE the server cannot hand it back — keep a local recovery point
+            // first (local-recovery-points.md). A failed capture throws and so
+            // aborts the apply; the ops stay undownloaded and retry next cycle.
+            const recoveryPoint =
+              options?.skipRecoveryPoint || !(await this._hasNewFullStateOp(validOps))
+                ? null
+                : await this.backupService.captureRecoveryPointIfMeaningful(
+                    'REMOTE_IMPORT',
+                  );
             fullStateApplyResult.committedFullStateOpIds =
               await this.applyNonConflictingOps(validOps, true, {
                 skipDeferredActionDrain: true,
+                isRowlessCatchUpAllowed: !options?.skipConflictDetection,
               });
+            if (recoveryPoint) {
+              this.recoveryPointBanner.showIfShrunk(
+                recoveryPoint.taskCount,
+                countAllTasks(
+                  extractFullStateFromPayload(lastFullStateOp(validOps)?.payload),
+                ),
+              );
+            }
           }
         } catch (error) {
           hasPrimaryError = true;
@@ -400,6 +435,9 @@ export class RemoteOpsProcessingService {
       await this.applyNonConflictingOps(
         validOps,
         options.callerHoldsOperationLogLock ?? false,
+        {
+          isReplayFromEmptyBaseline: options.isReplayFromEmptyBaseline,
+        },
       );
       await this.validateAfterSync(options.callerHoldsOperationLogLock ?? false);
       return {
@@ -455,22 +493,12 @@ export class RemoteOpsProcessingService {
               entityId: conflict.entityId,
               localOpIds: conflict.localOps.map((op) => op.id),
               remoteOpIds: conflict.remoteOps.map((op) => op.id),
-              suggestedResolution: conflict.suggestedResolution,
             })),
           },
         );
         // Auto-resolve conflicts using Last-Write-Wins strategy.
         // Piggyback non-conflicting ops so they're applied with resolved conflicts.
         // Validation failure is surfaced via the session-validation latch.
-        //
-        // PRODUCER FREEZE (journal half) for the conflict-review rollback, set
-        // here at the only production entry point so the producer stops at the
-        // fleet boundary while the service keeps the capability intact:
-        //  - disableConflictJournal: stop persisting the discarded side of a
-        //    conflict verbatim, so that device-local data obligation does not
-        //    expand beyond the edge/internal builds that already carry it.
-        // Reverting the freeze = drop that line.
-        //
         // The disjoint-merge half of the original #9061 freeze was UNFROZEN for
         // #9095: with the merge disabled, concurrent edits to DIFFERENT fields
         // of one entity resolve by whole-entity LWW and the earlier side's edit
@@ -483,20 +511,34 @@ export class RemoteOpsProcessingService {
           nonConflicting,
           {
             callerHoldsOperationLogLock: true,
-            disableConflictJournal: true,
+            ...(options?.rebaseKeptTimeDeltas
+              ? {
+                  rebaseKeptTimeDeltas: true,
+                  assertFence: (context: string) =>
+                    this.providerManager.assertSyncEpochUnchanged(
+                      options.fenceEpoch,
+                      context,
+                    ),
+                }
+              : {}),
           },
         );
         localWinOpsCreated = lwwResult.localWinOpsCreated;
-        return;
-      }
-
-      // ─────────────────────────────────────────────────────────────────────────
-      // STEP 6: No Conflicts - Apply directly and validate
-      // ─────────────────────────────────────────────────────────────────────────
-      if (nonConflicting.length > 0) {
-        await this.applyNonConflictingOps(nonConflicting, true);
+      } else if (nonConflicting.length > 0) {
+        // ───────────────────────────────────────────────────────────────────────
+        // STEP 6: No Conflicts - Apply directly and validate
+        // ───────────────────────────────────────────────────────────────────────
+        await this.applyNonConflictingOps(nonConflicting, true, {
+          isRowlessCatchUpAllowed: true,
+        });
         await this.validateAfterSync(true); // Inside sp_op_log lock
       }
+
+      // #10377: a pending reorder that crossed a competing order or a delete
+      // applied above is reissued now, before it can upload stale.
+      localWinOpsCreated += (
+        await this.supersededOperationResolver.reissueCrossedPendingReorders()
+      ).created;
     });
     return {
       localWinOpsCreated,
@@ -512,13 +554,7 @@ export class RemoteOpsProcessingService {
    * category to avoid snack spam from periodic sync retries (the block persists
    * until an app update or migration fix, and every retry re-hits it).
    */
-  private _notifyBlockedOp(
-    reason:
-      | 'VERSION_UNSUPPORTED'
-      | 'VERSION_TOO_NEW'
-      | 'INVALID_SCHEMA_VERSION'
-      | 'MIGRATION_FAILED',
-  ): void {
+  private _notifyBlockedOp(reason: RemoteOpBlockReason): void {
     if (this.snackService.hasPendingPersistentAction()) {
       // Never replace a visible persistent recovery action (e.g. the USE_REMOTE
       // Undo — the only entry point to the pre-replace backup). The block
@@ -572,12 +608,32 @@ export class RemoteOpsProcessingService {
    *        sp_op_log lock after remote clocks are merged.
    * @param options.skipDeferredActionDrain - If true, the caller owns a wider
    *        apply window and drains deferred actions after validation or abort.
+   * @param options.isRowlessCatchUpAllowed - Set by the ordinary download only;
+   *        see RowlessCatchUpService.
    * @throws Re-throws if application fails (ops marked as failed first)
    */
+  /**
+   * A full-state op already in the log is skipped by `appendBatchSkipDuplicates`
+   * and never replaces state, so a re-delivered duplicate (forced download from
+   * seq 0, #9975) must not rotate a real recovery point out of the ring.
+   */
+  private async _hasNewFullStateOp(ops: Operation[]): Promise<boolean> {
+    for (const op of ops) {
+      if (this._isFullStateOperation(op) && !(await this.opLogStore.hasOp(op.id))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async applyNonConflictingOps(
     ops: Operation[],
     callerHoldsLock: boolean = false,
-    options: { skipDeferredActionDrain?: boolean } = {},
+    options: {
+      skipDeferredActionDrain?: boolean;
+      isReplayFromEmptyBaseline?: boolean;
+      isRowlessCatchUpAllowed?: boolean;
+    } = {},
   ): Promise<string[]> {
     const locallyReplayableOps =
       await this._withLocalOnlySyncSettingsForFullStateOps(ops);
@@ -594,24 +650,32 @@ export class RemoteOpsProcessingService {
     try {
       // Core owns the generic crash-safety ordering. Angular diagnostics,
       // validation, and user notifications stay in this service.
-      const result = await applyRemoteOperations({
-        ops: locallyReplayableOps,
-        store: this.opLogStore,
-        applier: {
-          applyOperations: (opsToApply, applyOptions) =>
-            this.operationApplier.applyOperations(opsToApply, {
-              skipDeferredLocalActions: true,
-              onReducersCommitted: applyOptions?.onReducersCommitted,
-            }),
-        },
-        isFullStateOperation: this._isFullStateOperation,
-        // The core invokes this before reducer application starts, after the
-        // incoming clock frontier is durable. Any subsequent failure can safely
-        // drain actions buffered by the reducer window.
-        onRemoteClocksDurable: () => {
-          canDrainDeferredActions = true;
-        },
-      });
+      const result = await this.rowlessCatchUp.apply(
+        locallyReplayableOps,
+        (store) =>
+          applyRemoteOperations({
+            ops: locallyReplayableOps,
+            store,
+            applier: {
+              applyOperations: (opsToApply, applyOptions) =>
+                this.operationApplier.applyOperations(opsToApply, {
+                  skipDeferredLocalActions: true,
+                  onReducersCommitted: applyOptions?.onReducersCommitted,
+                  ...(options.isReplayFromEmptyBaseline
+                    ? { isReplayFromEmptyBaseline: true }
+                    : {}),
+                }),
+            },
+            isFullStateOperation: this._isFullStateOperation,
+            // The core invokes this before reducer application starts, after the
+            // incoming clock frontier is durable. Any subsequent failure can safely
+            // drain actions buffered by the reducer window.
+            onRemoteClocksDurable: () => {
+              canDrainDeferredActions = true;
+            },
+          }),
+        options.isRowlessCatchUpAllowed ?? false,
+      );
 
       committedFullStateOpIds = result.appliedOps
         .filter((op) => FULL_STATE_OP_TYPES.has(op.opType))
@@ -642,6 +706,15 @@ export class RemoteOpsProcessingService {
             `Marking ${result.failedOpIds.length} ops as failed.`,
           result.failedOp.error,
         );
+
+        // Same reasoning as the blocked-op withdrawal above: the cursor the
+        // caller supplied covers ops this client did NOT apply, so a REPAIR
+        // minted by the validation below must not claim it. A falsely causal
+        // REPAIR is auto-accepted by receivers, which then DROP their
+        // concurrent prefix ops (`SyncImportFilterService`, isPrefixOp +
+        // repairBaseServerSeq !== undefined) instead of replaying them after
+        // the repair boundary — deleting work the snapshot never contained.
+        this.repairSyncContext.dropBaseServerSeqForCurrentRun();
 
         await this._validateAndFlagSession(
           'partial-apply-failure',
@@ -759,6 +832,7 @@ export class RemoteOpsProcessingService {
           syncImportReason: op.syncImportReason ?? null,
           vectorClock: op.vectorClock,
         })),
+        // eslint-disable-next-line local-rules/no-user-content-in-logs -- grandfathered log baseline (2026-09), not yet triaged
         priorClock: priorClock ?? null,
         priorClockSize: priorClock ? Object.keys(priorClock).length : 0,
         priorUnsyncedCount: priorUnsynced.length,
@@ -837,7 +911,12 @@ export class RemoteOpsProcessingService {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
-    return { nonConflicting, conflicts };
+    return reclassifyDominatedTaskPatches(
+      remoteOps,
+      nonConflicting,
+      conflicts,
+      localPendingOpsByEntity,
+    );
   }
 
   /**

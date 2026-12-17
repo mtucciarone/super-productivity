@@ -1,4 +1,5 @@
 import { expect, test } from '../../fixtures/test.fixture';
+import { searchFor, searchResult } from '../../utils/search-helpers';
 import type { Page } from '@playwright/test';
 
 /**
@@ -22,12 +23,6 @@ import type { Page } from '@playwright/test';
  * a trace from the reporter says which. Keep this test as a guard so the
  * behaviour that DOES work cannot silently regress.
  */
-
-const openGlobalSearch = async (page: Page): Promise<void> => {
-  await page.keyboard.press('Shift+F');
-  await expect(page).toHaveURL(/\/#\/search$/);
-  await expect(page.locator('search-page')).toBeVisible();
-};
 
 const getTaskDomId = async (
   taskEl: import('@playwright/test').Locator,
@@ -103,7 +98,8 @@ const unlistFromItsProject = async (page: Page, taskId: string): Promise<void> =
 /**
  * Strips every context membership from the task so it renders nowhere.
  * Raw actions carry no `meta`, which is fine here: the reducers apply first and
- * the only consequence is a post-reducer isRemote devError that auto-dismisses.
+ * the post-reducer archive handler reads `meta?.isRemote`, so a missing `meta`
+ * simply reads as a local action.
  */
 const makeTaskAnOrphan = async (page: Page, taskId: string): Promise<void> => {
   await page.evaluate((id) => {
@@ -190,11 +186,8 @@ test.describe('Global Search — orphan task (#8780)', () => {
     // is wrong and the rest of the test proves nothing.
     await expect(taskPage.getTaskByText(taskName)).toBeHidden();
 
-    await openGlobalSearch(page);
-    await page.locator('search-page .search-field input').fill(taskName);
-    const result = page
-      .locator('search-page mat-list-item')
-      .filter({ hasText: taskName });
+    await searchFor(page, taskName);
+    const result = searchResult(page, taskName);
     await expect(result).toHaveCount(1);
     await result.click();
 
@@ -259,11 +252,8 @@ test.describe('Global Search — orphan task (#8780)', () => {
     // Precondition: unreachable in its own project list.
     await expect(taskPage.getTaskByText(taskName)).toBeHidden();
 
-    await openGlobalSearch(page);
-    await page.locator('search-page .search-field input').fill(taskName);
-    const result = page
-      .locator('search-page mat-list-item')
-      .filter({ hasText: taskName });
+    await searchFor(page, taskName);
+    const result = searchResult(page, taskName);
     await expect(result).toHaveCount(1);
     await result.click();
 

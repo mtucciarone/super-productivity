@@ -7,12 +7,10 @@
         let-icon
         let-labelKey="labelKey"
       >
-        <mat-icon
-          class="tab-icon"
-          [matTooltip]="labelKey | translate"
-          >{{ icon }}</mat-icon
-        >
-        <span class="tab-label">{{ labelKey | translate }}</span>
+        <span class="tab-label-content">
+          <mat-icon class="tab-icon">{{ icon }}</mat-icon>
+          <span class="tab-label-text">{{ labelKey | translate }}</span>
+        </span>
       </ng-template>
 
       <mat-form-field
@@ -21,9 +19,10 @@
         subscriptSizing="dynamic"
       >
         <mat-icon matPrefix>search</mat-icon>
-        <mat-label>{{ T.PS.SEARCH_PLACEHOLDER | translate }}</mat-label>
         <input
           matInput
+          [attr.aria-label]="T.PS.SEARCH_PLACEHOLDER | translate"
+          [placeholder]="T.PS.SEARCH_PLACEHOLDER | translate"
           [matAutocomplete]="settingsSearchAutoEl"
           [ngModel]="searchQuery"
           (ngModelChange)="onSearchChange($event)"
@@ -69,6 +68,9 @@
 
       <mat-tab-group
         class="settings-tabs"
+        tabHeaderWheelScroll
+        mat-align-tabs="center"
+        [mat-stretch-tabs]="false"
         [(selectedIndex)]="selectedTabIndex"
         animationDuration="200ms"
       >
@@ -83,14 +85,17 @@
             ></ng-container>
           </ng-template>
           <div class="tab-content">
-            <h2 class="mat-h2 section-title">
+            <h2 class="section-title">
               {{ 'PS.TABS.GENERAL' | translate }}
             </h2>
-            <theme-selector></theme-selector>
+            <section class="config-section appearance-section">
+              <theme-selector></theme-selector>
+            </section>
             @for (section of generalFormCfg; track section.key) {
               <section class="config-section section-{{ section.key }}">
                 <config-section
                   (save)="saveGlobalCfg($event)"
+                  (isExpandedChange)="onSectionExpandedChange(section, $event)"
                   [cfg]="getGlobalCfgSection(section.key)"
                   [isExpanded]="isSectionExpanded(section)"
                   [section]="section"
@@ -111,13 +116,14 @@
             ></ng-container>
           </ng-template>
           <div class="tab-content">
-            <h2 class="mat-h2 section-title">
+            <h2 class="section-title">
               {{ 'PS.TABS.TASKS' | translate }}
             </h2>
             @for (section of globalTasksFormCfg; track section.key) {
               <section class="config-section section-{{ section.key }}">
                 <config-section
                   (save)="saveGlobalCfg($event)"
+                  (isExpandedChange)="onSectionExpandedChange(section, $event)"
                   [cfg]="getGlobalCfgSection(section.key)"
                   [isExpanded]="isSectionExpanded(section)"
                   [section]="section"
@@ -148,13 +154,23 @@
             ></ng-container>
           </ng-template>
           <div class="tab-content">
-            <h2 class="mat-h2 section-title">
+            <h2 class="section-title">
               {{ 'PS.TABS.TIME_TRACKING' | translate }}
             </h2>
+            <!-- Same switch as in General › App Features: people look for it here. -->
+            <section class="config-section time-tracking-switch">
+              <config-form
+                (save)="saveTimeTrackingSwitch($event)"
+                [cfg]="globalCfg.appFeatures"
+                [formCfg]="timeTrackingSwitchFormCfg"
+                sectionKey="appFeatures"
+              ></config-form>
+            </section>
             @for (section of timeTrackingFormCfg; track section.key) {
               <section class="config-section section-{{ section.key }}">
                 <config-section
                   (save)="saveGlobalCfg($event)"
+                  (isExpandedChange)="onSectionExpandedChange(section, $event)"
                   [cfg]="getGlobalCfgSection(section.key)"
                   [isExpanded]="isSectionExpanded(section)"
                   [section]="section"
@@ -175,13 +191,14 @@
             ></ng-container>
           </ng-template>
           <div class="tab-content tour-productivityHelper">
-            <h2 class="mat-h2 section-title">
+            <h2 class="section-title">
               {{ 'PS.TABS.PRODUCTIVITY' | translate }}
             </h2>
             @for (section of globalProductivityConfigFormCfg; track section.key) {
               <section class="config-section section-{{ section.key }}">
                 <config-section
                   (save)="saveGlobalCfg($event)"
+                  (isExpandedChange)="onSectionExpandedChange(section, $event)"
                   [cfg]="getGlobalCfgSection(section.key)"
                   [isExpanded]="isSectionExpanded(section)"
                   [section]="section"
@@ -202,7 +219,7 @@
             ></ng-container>
           </ng-template>
           <div class="tab-content">
-            <h2 class="mat-h2 section-title">
+            <h2 class="section-title">
               {{ 'PS.TABS.PLUGINS' | translate }}
             </h2>
             <section class="config-section plugin-section">
@@ -212,6 +229,7 @@
               <section class="config-section section-{{ section.key }}">
                 <config-section
                   (save)="saveGlobalCfg($event)"
+                  (isExpandedChange)="onSectionExpandedChange(section, $event)"
                   [cfg]="getGlobalCfgSection(section.key)"
                   [isExpanded]="isSectionExpanded(section)"
                   [section]="section"
@@ -232,7 +250,7 @@
             ></ng-container>
           </ng-template>
           <div class="tab-content">
-            <h2 class="mat-h2 section-title">
+            <h2 class="section-title">
               {{ 'PS.TABS.SYNC_BACKUP' | translate }}
             </h2>
             <section class="config-section sync-summary">
@@ -288,22 +306,19 @@
                     <mat-icon>tune</mat-icon>
                     {{ 'PS.SYNC.CONFIGURE' | translate }}
                   </button>
-                  <button
-                    routerLink="/sync-conflicts"
-                    mat-stroked-button
-                    type="button"
-                  >
-                    <mat-icon>rule</mat-icon>
-                    {{ 'F.SYNC.CONFLICT_REVIEW.CONFIG_LINK' | translate }}
-                  </button>
                 </div>
               }
             </section>
 
             @for (section of globalImexFormCfg; track section.key) {
-              <section class="config-section imex-section section-{{ section.key }}">
+              <!-- Import/Export is the only section linked to with a highlight (first-run tip) -->
+              <section
+                class="config-section imex-section section-{{ section.key }}"
+                [class.onboarding-pulse]="highlightedSection() === section.key"
+              >
                 <config-section
                   (save)="saveGlobalCfg($event)"
+                  (isExpandedChange)="onSectionExpandedChange(section, $event)"
                   [cfg]="getGlobalCfgSection(section.key)"
                   [isExpanded]="isSectionExpanded(section)"
                   [section]="section"

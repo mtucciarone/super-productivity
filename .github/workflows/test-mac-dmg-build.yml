@@ -3,9 +3,13 @@ name: Test macOS DMG Build
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-verify-dmg:
     runs-on: macos-15
+    timeout-minutes: 60
     env:
       UNSPLASH_KEY: ${{ secrets.UNSPLASH_KEY }}
       UNSPLASH_CLIENT_ID: ${{ secrets.UNSPLASH_CLIENT_ID }}
@@ -18,18 +22,18 @@ jobs:
         uses: ./.github/actions/setup-electron-build
 
       # @nx/nx-darwin-arm64 + dmg-license aren't in package.json (npm's
-      # optional-dep bug skips them), so install them explicitly. That install
-      # and `npm i` both run electron's flaky postinstall binary download, so
-      # retry the whole thing — dropping node_modules/electron between tries
-      # forces the postinstall to re-run (npm skips it for a present package).
+      # optional-dep bug skips them), so install them explicitly, and retry to
+      # ride out transient npm registry flakiness. (Since Electron 42 `npm i`
+      # no longer downloads the Electron binary; electron-builder fetches its
+      # own copy when packaging.)
       - name: Install npm packages
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
           timeout_minutes: 10
           max_attempts: 3
           retry_wait_seconds: 15
           shell: bash
-          command: npm install @nx/nx-darwin-arm64 dmg-license && npm i || { rm -rf node_modules/electron; exit 1; }
+          command: npm install @nx/nx-darwin-arm64 dmg-license && npm i
 
       - name: Decode provisioning profile
         shell: bash
@@ -109,7 +113,7 @@ jobs:
           fi
 
       - name: Upload DMG artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-dmg-build
           path: .tmp/app-builds/*.dmg

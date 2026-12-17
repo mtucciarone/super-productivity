@@ -19,7 +19,7 @@ import { takeUntilDestroyed, toObservable, toSignal } from '@angular/core/rxjs-i
 import { FormsModule } from '@angular/forms';
 import { CdkTextareaAutosize } from '@angular/cdk/text-field';
 import { MentionModule } from '../../../ui/mentions';
-import { MatIconButton } from '@angular/material/button';
+import { MatButton, MatIconButton } from '@angular/material/button';
 import { MatIcon } from '@angular/material/icon';
 import { MatTooltip } from '@angular/material/tooltip';
 import { AsyncPipe, NgTemplateOutlet } from '@angular/common';
@@ -28,6 +28,7 @@ import { blendInOutAnimation } from 'src/app/ui/animations/blend-in-out.ani';
 import { expandFadeAnimation } from '../../../ui/animations/expand.ani';
 import { TaskCopy, TaskReminderOptionId } from '../task.model';
 import { TaskService } from '../task.service';
+import { TaskSchedulingService } from '../task-scheduling.service';
 import { WorkContextService } from '../../work-context/work-context.service';
 import { WorkContext, WorkContextType } from '../../work-context/work-context.model';
 import { ProjectService } from '../../project/project.service';
@@ -45,8 +46,10 @@ import {
   timeout,
   withLatestFrom,
 } from 'rxjs/operators';
-import { IS_ANDROID_WEB_VIEW } from '../../../util/is-android-web-view';
-import { BehaviorSubject, combineLatest, from, Observable } from 'rxjs';
+import { IS_ANDROID_WEB_VIEW_TOKEN } from '../../../util/is-android-web-view';
+import { IosKeyboardService } from '../../../core/theme/ios-keyboard.service';
+import { DateTimeFormatService } from '../../../core/date-time-format/date-time-format.service';
+import { BehaviorSubject, combineLatest, firstValueFrom, from, Observable } from 'rxjs';
 import { MatDialog } from '@angular/material/dialog';
 import { DialogConfirmComponent } from '../../../ui/dialog-confirm/dialog-confirm.component';
 import {
@@ -56,18 +59,23 @@ import {
 } from '@angular/material/autocomplete';
 import { MatProgressSpinner } from '@angular/material/progress-spinner';
 import { AddTaskSuggestion } from './add-task-suggestions.model';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { IssueIconPipe } from '../../issue/issue-icon/issue-icon.pipe';
+// eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
 import { TagComponent } from '../../tag/tag/tag.component';
 import { truncate } from '../../../util/truncate';
 import { SnackService } from '../../../core/snack/snack.service';
+import type { ViewTaskPrefill } from '../view-task-list.token';
 import { AddTaskBarStateService } from './add-task-bar-state.service';
+import { AddTaskBarState } from './add-task-bar.const';
 import { AddTaskBarParserService } from './add-task-bar-parser.service';
+import { rollWeekendDateForRepeat } from './roll-weekend-date-for-repeat';
 import { ShortSyntaxSegment, splitTextByRanges } from '../short-syntax-ranges';
 import { AddTaskBarActionsComponent } from './add-task-bar-actions/add-task-bar-actions.component';
 import { MarkdownPasteService } from '../markdown-paste.service';
 import { dateStrToUtcDate } from '../../../util/date-str-to-utc-date';
 import { isValidSplitTime } from '../../../util/is-valid-split-time';
-import { getDateTimeFromClockString } from '../../../util/get-date-time-from-clock-string';
+import { getRepeatDueWithTime } from '../../task-repeat-cfg/store/get-repeat-due-with-time.util';
 import { remindOptionToMilliseconds } from '../util/remind-option-to-milliseconds';
 import { unique } from '../../../util/unique';
 import { MentionConfigService } from '../mention-config.service';
@@ -76,7 +84,7 @@ import { DEFAULT_TASK_REPEAT_CFG } from '../../task-repeat-cfg/task-repeat-cfg.m
 import { getQuickSettingUpdates } from '../../task-repeat-cfg/dialog-edit-task-repeat-cfg/get-quick-setting-updates';
 import { getIntervalRepeatUpdates } from '../../task-repeat-cfg/dialog-edit-task-repeat-cfg/get-interval-repeat-updates';
 import { getDefaultSkipOverdue } from '../../task-repeat-cfg/dialog-edit-task-repeat-cfg/get-default-skip-overdue';
-import { TranslateModule, TranslateService } from '@ngx-translate/core';
+import { TranslateService, TranslatePipe } from '@ngx-translate/core';
 import { ShortSyntaxTag, shortSyntaxToTags } from './short-syntax-to-tags';
 import { DEFAULT_PROJECT_COLOR } from '../../work-context/work-context.const';
 import { Log } from '../../../core/log';
@@ -88,6 +96,9 @@ import { PlannerActions } from '../../planner/store/planner.actions';
 import { DateService } from '../../../core/date/date.service';
 import { MenuTreeService } from '../../menu-tree/menu-tree.service';
 import { SelectOptionRowComponent } from '../../../ui/select-option-row/select-option-row.component';
+import { toPersistableRemindOption } from '../../planner/dialog-schedule-task/task-reminder-options.const';
+import { AddTaskBarImagesService } from './add-task-bar-images.service';
+import { EnlargeImgDirective } from '../../../ui/enlarge-img/enlarge-img.directive';
 
 export interface TaskAddEvent {
   taskId: string;
@@ -102,10 +113,20 @@ export interface TaskAddEvent {
   changeDetection: ChangeDetectionStrategy.OnPush,
   animations: [blendInOutAnimation, expandFadeAnimation],
   standalone: true,
+  /* eslint-disable @typescript-eslint/naming-convention*/
+  host: {
+    // The global bar is fixed and outside the CDK overlay layer, so it gets its
+    // iOS keyboard offset here rather than from <html> (see IosKeyboardService
+    // for why nothing is written there). Null leaves the `:root` default.
+    '[style.--keyboard-overlay-offset]':
+      'isGlobalBarVariant() ? iosKeyboardService.keyboardOverlayOffset() : null',
+  },
+  /* eslint-enable @typescript-eslint/naming-convention*/
   imports: [
     FormsModule,
     CdkTextareaAutosize,
     MatIconButton,
+    MatButton,
     MatIcon,
     MatTooltip,
     AsyncPipe,
@@ -118,13 +139,16 @@ export interface TaskAddEvent {
     IssueIconPipe,
     TagComponent,
     AddTaskBarActionsComponent,
-    TranslateModule,
+    TranslatePipe,
     SelectOptionRowComponent,
+    EnlargeImgDirective,
   ],
   providers: [AddTaskBarStateService, AddTaskBarParserService],
 })
 export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
+  readonly draftImages = inject(AddTaskBarImagesService);
   private readonly _taskService = inject(TaskService);
+  private readonly _taskSchedulingService = inject(TaskSchedulingService);
   private readonly _workContextService = inject(WorkContextService);
   private readonly _projectService = inject(ProjectService);
   private readonly _tagService = inject(TagService);
@@ -139,8 +163,10 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
   private readonly _taskRepeatCfgService = inject(TaskRepeatCfgService);
   private readonly _markdownPasteService = inject(MarkdownPasteService);
   private readonly _dateService = inject(DateService);
+  private readonly _dateTimeFormatService = inject(DateTimeFormatService);
   private readonly _menuTreeService = inject(MenuTreeService);
   readonly stateService = inject(AddTaskBarStateService);
+  readonly iosKeyboardService = inject(IosKeyboardService);
 
   T = T;
 
@@ -154,6 +180,8 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
   isHideTagTitles = input<boolean>(false);
   tagsToRemove = input<string[]>([]);
   planForDay = input<string>();
+  /** A view's values, shown as chips the user can remove. */
+  viewPrefill = input<ViewTaskPrefill>();
 
   // Outputs
   afterTaskAdd = output<TaskAddEvent>();
@@ -167,16 +195,28 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
   isAddToBacklog = signal(false);
   isSearchMode = signal(false);
   isSearchLoading = signal(false);
+  // The term the last search came back empty for; compared to the live input so
+  // the "no matches" row hides while typing instead of flashing per keystroke.
+  private readonly _noMatchesForTerm = signal<string | null>(null);
+  isShowNoSearchMatches = computed(
+    () =>
+      this.isSearchMode() &&
+      !this.isSearchLoading() &&
+      !!this.stateService.inputTxt() &&
+      this._noMatchesForTerm() === this.stateService.inputTxt(),
+  );
   activatedSuggestion$ = new BehaviorSubject<AddTaskSuggestion | null>(null);
   isMentionListShown = signal(false);
   isScheduleDialogOpen = signal(false);
 
   // Computed signals for projects and tags
-  projects = this._projectService.listInTreeOrderForUI;
+  projects = this._projectService.listInTreeOrder;
   // Observable version for compatibility with existing code
   projects$ = toObservable(this.projects);
   tags$ = this._tagService.tags$;
-  suggestions$!: Observable<AddTaskSuggestion[]>;
+  // one subscription feeds both the list and the "no matches" row, so the two
+  // can never show results of different searches
+  suggestions = signal<AddTaskSuggestion[]>([]);
   activatedIssueTask = toSignal(this.activatedSuggestion$, { initialValue: null });
 
   // Computed values
@@ -189,6 +229,33 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
   }
 
   hasNewTags = computed(() => this.stateService.state().newTagTitles.length > 0);
+  /** The user's choices leave the new task outside the view it's added in. */
+  isHiddenInView = computed(() => {
+    const prefill = this.viewPrefill();
+    if (!prefill) {
+      return false;
+    }
+    const state = this.stateService.state();
+    return prefill.isHidden({
+      projectId: state.projectId ?? undefined,
+      tagIds: this._newTaskTagIds(state),
+      dueDay: state.date ?? undefined,
+    });
+  });
+
+  /**
+   * The new task's tags: the chips, the title's #tags and `extraTagIds`, each
+   * once (a view's tag can be both a chip and a #tag), minus `tagsToRemove`.
+   */
+  private _newTaskTagIds(
+    { tagIds, tagIdsFromTxt }: Pick<AddTaskBarState, 'tagIds' | 'tagIdsFromTxt'>,
+    extraTagIds: readonly string[] = [],
+  ): string[] {
+    const tagsToRemove = this.tagsToRemove();
+    return unique([...tagIds, ...tagIdsFromTxt, ...extraTagIds]).filter(
+      (id) => !tagsToRemove.includes(id),
+    );
+  }
   currentProject = computed(() =>
     this.projects().find((p) => p.id === this.stateService.state().projectId),
   );
@@ -266,13 +333,14 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
           projects,
           defaultColor: activeWorkContext?.theme?.primary || DEFAULT_PROJECT_COLOR,
           shortSyntaxConfig,
+          dateLocale: this._dateTimeFormatService.dateInputLocale(),
         }),
       ),
     ),
     startWith([]),
   );
 
-  mentionCfg$ = inject(MentionConfigService).mentionConfig$;
+  mentionCfg$ = inject(MentionConfigService).addTaskBarMentionConfig$;
 
   // View children
   inputEl = viewChild<ElementRef<HTMLTextAreaElement>>('inputEl');
@@ -331,6 +399,10 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
     this.syncHighlightScroll();
   });
 
+  // Injected rather than read from the constant so the two focus paths below
+  // are reachable from tests (see IS_ANDROID_WEB_VIEW_TOKEN).
+  private readonly _isAndroidWebView = inject(IS_ANDROID_WEB_VIEW_TOKEN);
+
   private _focusTimeout?: number;
   private _autocompleteTimeout?: number;
   private _processingAutocompleteSelection = false;
@@ -341,6 +413,7 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
     this._setProjectInitially();
     this._setTagInitially();
     this._setupDefaultDate();
+    this.applyViewPrefill();
     this._setupTextParsing();
     this._setupSuggestions();
 
@@ -390,6 +463,29 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
       });
   }
 
+  /** Fills in the view's chips again (also the "Add back" of a hidden task). */
+  applyViewPrefill(): void {
+    const fields = this.viewPrefill()?.fields;
+    if (!fields) {
+      return;
+    }
+    if (fields.projectId) {
+      this.stateService.updateProjectId(fields.projectId);
+    }
+    if (fields.tagIds?.length) {
+      this._defaultTagIds = fields.tagIds;
+      this.stateService.updateTagIds(
+        unique([...this.stateService.state().tagIds, ...fields.tagIds]),
+      );
+    }
+    if (fields.dueDay) {
+      this.stateService.updateDate(fields.dueDay);
+    }
+    if (fields.deadlineDay) {
+      this.stateService.updateDeadline(fields.deadlineDay);
+    }
+  }
+
   private _setupDefaultDate(): void {
     this.defaultDateAndTime$
       .pipe(first(), takeUntilDestroyed(this._destroyRef))
@@ -422,6 +518,7 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
                 defaultProject!,
                 date,
                 time,
+                this._dateTimeFormatService.dateInputLocale(),
               ),
             );
           },
@@ -432,27 +529,34 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
   }
 
   private _setupSuggestions(): void {
-    this.suggestions$ = this._addTaskBarIssueSearchService.getFilteredIssueSuggestions$(
-      this.stateService.inputTxt$,
-      this._isSearchIssueProviders$,
-      this.isSearchLoading,
-    );
-
-    // Auto-activate first suggestion when autoActiveFirstOption is true
-    this.suggestions$
+    this._addTaskBarIssueSearchService
+      .getFilteredIssueSuggestions$(
+        this.stateService.inputTxt$,
+        this._isSearchIssueProviders$,
+        this.isSearchLoading,
+      )
       .pipe(takeUntilDestroyed(this._destroyRef))
       .subscribe((suggestions) => {
+        this.suggestions.set(suggestions ?? []);
+        // Auto-activate first suggestion when autoActiveFirstOption is true
         if (suggestions && suggestions.length > 0) {
           this.onTaskSuggestionActivated(suggestions[0]);
         } else {
           this.onTaskSuggestionActivated(null);
         }
+        this._noMatchesForTerm.set(
+          suggestions?.length ? null : this.stateService.inputTxt(),
+        );
       });
   }
 
   // Public methods
   async addTask(): Promise<void> {
-    if (this._processingAutocompleteSelection || this._isAddingTask) {
+    if (
+      this._processingAutocompleteSelection ||
+      this._isAddingTask ||
+      this.draftImages.isLoading()
+    ) {
       return;
     }
 
@@ -473,38 +577,32 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
     const title = currentState.cleanText || rawInput;
     if (!title) return;
 
+    const draftAttachments = this.draftImages.attachments();
     this._isAddingTask = true;
     try {
       const state = currentState;
-      let finalTagIds = [...state.tagIds, ...state.tagIdsFromTxt];
-
-      if (this.hasNewTags()) {
-        const shouldCreateNewTags = await this._confirmNewTags();
-        if (shouldCreateNewTags) {
-          const newTagIds = await this._createNewTags(state.newTagTitles);
-          finalTagIds = [...finalTagIds, ...newTagIds];
-        }
-      }
-
-      // Filter out tags to remove if specified
-      const tagsToRemoveList = this.tagsToRemove();
-      if (tagsToRemoveList && tagsToRemoveList.length > 0) {
-        finalTagIds = finalTagIds.filter((tagId) => !tagsToRemoveList.includes(tagId));
-      }
+      const newTagIds =
+        this.hasNewTags() && (await this._confirmNewTags())
+          ? await this._createNewTags(state.newTagTitles)
+          : [];
 
       const additionalFields = this.additionalFields();
       const taskData: Partial<TaskCopy> = {
         ...additionalFields,
         projectId: state.projectId,
-        tagIds: additionalFields?.tagIds
-          ? unique([...finalTagIds, ...additionalFields.tagIds])
-          : finalTagIds,
+        // The caller's tags are added after `tagsToRemove`, so they always stay.
+        tagIds: unique([
+          ...this._newTaskTagIds(state, newTagIds),
+          ...(additionalFields?.tagIds ?? []),
+        ]),
         // needs to be 0
         timeEstimate: state.estimate || 0,
-        attachments:
-          state.attachments.length > 0
+        attachments: [
+          ...(state.attachments.length > 0
             ? state.attachments
-            : additionalFields?.attachments || [],
+            : additionalFields?.attachments || []),
+          ...draftAttachments,
+        ],
       };
 
       const note = this.stateService.noteTxt().trim();
@@ -516,12 +614,16 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
         taskData.timeSpentOnDay = state.spent;
       }
 
+      if (state.priority) {
+        taskData.priority = state.priority;
+      }
+
       if (state.deadlineDate) {
         if (state.deadlineTime && isValidSplitTime(state.deadlineTime)) {
-          const deadlineDateObj = dateStrToUtcDate(state.deadlineDate);
-          const deadlineTimestamp = getDateTimeFromClockString(
+          const deadlineTimestamp = getRepeatDueWithTime(
             state.deadlineTime,
-            deadlineDateObj,
+            dateStrToUtcDate(state.deadlineDate),
+            this._dateService.getStartOfNextDayDiffMs(),
           );
           taskData.deadlineWithTime = deadlineTimestamp;
           if (
@@ -538,25 +640,42 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
         }
       }
 
-      if (state.date) {
-        // Parse date components to create date in local timezone
-        // This avoids timezone issues when parsing date strings like "2024-01-15"
-        const [year, month, day] = state.date.split('-').map(Number);
-        const date = new Date(year, month - 1, day);
+      // One day for the whole submit. A Monday-to-Friday schedule has no
+      // weekend occurrence, so a weekend day is one the task never starts on:
+      // the occurrence engine moves it to the following Monday off the config's
+      // weekday flags (getFirstRepeatOccurrence), while the weekend day stays
+      // behind in the config's `startDate` — where the repeat dialog re-derives
+      // every later quick setting from it, turning "weekly on current weekday"
+      // into a Saturday recurrence.
+      //
+      // Rolled here rather than on the date chip, so the day the user picked
+      // stays the day the bar shows and the repeat menu's labels are built
+      // from. Computed once, so the task's due day and the config's start date
+      // cannot disagree across a logical-day rollover between two `todayStr()`
+      // calls. The effects would correct the due day anyway; writing it here
+      // just spares the user a task that first appears on the Saturday.
+      const startDay = rollWeekendDateForRepeat(
+        state.date || this._dateService.todayStr(),
+        state.repeat,
+      );
 
-        if (state.time) {
-          // TODO we need to add unit tests to confirm this works
-          const [hours, minutes] = state.time.split(':').map(Number);
-          date.setHours(hours, minutes, 0, 0);
-          taskData.dueWithTime = date.getTime();
+      if (state.date) {
+        if (state.time && isValidSplitTime(state.time)) {
+          // state.date is a logical day: a time before a custom day start is
+          // that day's late night, on the next calendar date (#12012)
+          taskData.dueWithTime = getRepeatDueWithTime(
+            state.time,
+            dateStrToUtcDate(startDay),
+            this._dateService.getStartOfNextDayDiffMs(),
+          );
           taskData.hasPlannedTime = true;
         } else {
-          taskData.dueDay = state.date;
+          taskData.dueDay = startDay;
         }
       } else if (state.repeat && state.repeat.type !== 'DIALOG') {
         // When a recurrence is set without an explicit date, set dueDay to today
         // so the first task instance appears as today's occurrence instead of staying in inbox
-        taskData.dueDay = this._dateService.todayStr();
+        taskData.dueDay = startDay;
       } else {
         // Explicitly set dueDay to undefined when no date is selected
         // This prevents automatic assignment of today's date in TODAY context
@@ -586,7 +705,7 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
           .getByIdOnce$(taskId)
           .pipe(timeout(1000))
           .subscribe((task) => {
-            this._taskService.scheduleTask(
+            this._taskSchedulingService.scheduleTask(
               task,
               taskData.dueWithTime!,
               resolvedRemindOption,
@@ -599,10 +718,12 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
       if (state.repeat) {
         const repeat = state.repeat;
         if (repeat.type === 'DIALOG') {
-          this._openRepeatDialogForTask(taskId, resolvedRemindOption);
+          this._openRepeatDialogForTask(
+            taskId,
+            toPersistableRemindOption(resolvedRemindOption),
+          );
         } else {
-          const startDate = state.date || this._dateService.todayStr();
-          const referenceDate = dateStrToUtcDate(startDate);
+          const referenceDate = dateStrToUtcDate(startDay);
           // An interval ("@every 2 days") has no preset to expand — it maps to a
           // CUSTOM config carrying the cycle and interval directly.
           const repeatUpdates =
@@ -618,14 +739,20 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
                 };
           const newRepeatCfg = {
             ...DEFAULT_TASK_REPEAT_CFG,
-            startDate,
+            startDate: startDay,
             ...repeatUpdates,
             title,
             notes: taskData.notes,
+            // Later occurrences take their priority from the config, so a
+            // "p1 @daily" must land here too, not only on the first instance
+            priority: taskData.priority,
             tagIds: taskData.tagIds ?? [],
             defaultEstimate: state.estimate || 0,
             startTime: state.time || undefined,
-            remindAt: state.time ? resolvedRemindOption : undefined,
+            // the schedule pick offers day/week lead times, a repeat cfg must not persist them
+            remindAt: state.time
+              ? toPersistableRemindOption(resolvedRemindOption)
+              : undefined,
           };
           // Seed the skipOverdue default from the chosen schedule, same as the
           // repeat dialog (there is no advanced toggle in the inline add-bar).
@@ -636,6 +763,9 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
         }
       }
 
+      for (const attachment of draftAttachments) {
+        this.draftImages.remove(attachment.id!);
+      }
       this.afterTaskAdd.emit({
         taskId,
         isAddToBottom: this.isAddToBottom(),
@@ -684,44 +814,52 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
     const planForDay = this.planForDay();
     let didPlanForDay = false;
 
-    if (suggestion.taskId && this.isNoDefaults() && !suggestion.isArchivedTask) {
+    if (suggestion.taskId && this.isNoDefaults()) {
       taskId = suggestion.taskId;
     } else if (suggestion.taskId && suggestion.isFromOtherContextAndTagOnlySearch) {
+      let isTaskFound = true;
       if (planForDay) {
         await this._planTaskForCurrentDay(suggestion.taskId);
         didPlanForDay = true;
       } else if (this._workContextService.activeWorkContextType === WorkContextType.TAG) {
         const task = await this._taskService.getByIdOnce$(suggestion.taskId).toPromise();
         this._taskService.moveToCurrentWorkContext(task);
+      } else {
+        // moving to another project carries the sub tasks along, so it needs them
+        const task = await firstValueFrom(
+          this._taskService.getByIdWithSubTaskData$(suggestion.taskId),
+        );
+        // deleted (e.g. by sync) since the search ran: nothing to move or report
+        isTaskFound = !!task;
+        if (task) {
+          this._taskService.moveToCurrentWorkContext(task);
+        }
       }
-      this._snackService.open({
-        ico: 'playlist_add',
-        msg: T.F.TASK.S.FOUND_MOVE_FROM_OTHER_LIST,
-        translateParams: {
-          title: truncate(suggestion.title),
-          contextTitle: suggestion.ctx?.title
-            ? truncate(suggestion.ctx.title)
-            : '~the void~',
-        },
-      });
-      taskId = suggestion.taskId;
+      if (isTaskFound) {
+        this._snackService.open({
+          ico: 'playlist_add',
+          msg: T.F.TASK.S.FOUND_MOVE_FROM_OTHER_LIST,
+          translateParams: {
+            title: truncate(suggestion.title),
+            contextTitle: suggestion.ctx?.title
+              ? truncate(suggestion.ctx.title)
+              : '~the void~',
+          },
+        });
+        taskId = suggestion.taskId;
+      }
     } else if (suggestion.taskId) {
       if (planForDay) {
         await this._planTaskForCurrentDay(suggestion.taskId);
         didPlanForDay = true;
-      } else {
-        this._taskService.getByIdOnce$(suggestion.taskId).subscribe((task) => {
-          this._taskService.moveToCurrentWorkContext(task);
-        });
+      } else if (suggestion.projectId) {
+        // Only the project's own backlog tasks get here (other projects' tasks
+        // take the branch above), so this is a move from the backlog, like the
+        // issue search's one.
+        this._projectService.moveTaskToTodayList(suggestion.taskId, suggestion.projectId);
       }
 
-      if (suggestion.isArchivedTask) {
-        this._snackService.open({
-          ico: 'unarchive',
-          msg: T.F.TASK.S.FOUND_RESTORE_FROM_ARCHIVE,
-          translateParams: { title: suggestion.title },
-        });
-      } else if (suggestion.projectId) {
+      if (suggestion.projectId) {
         this._snackService.open({
           ico: 'arrow_upward',
           msg: T.F.TASK.S.FOUND_MOVE_FROM_BACKLOG,
@@ -771,6 +909,7 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
   }
 
   onPaste(event: ClipboardEvent): void {
+    if (!this.isSearchMode() && this.draftImages.paste(event)) return;
     const pastedText = event.clipboardData?.getData('text/plain');
     if (!pastedText) return;
 
@@ -781,16 +920,23 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
     if (!this._markdownPasteService.isMarkdownTaskList(pastedText)) return;
 
     event.preventDefault();
-    this._markdownPasteService.handleMarkdownPaste(pastedText, null).then(() => {
-      this.stateService.updateInputTxt('');
-    });
+    this._markdownPasteService
+      .handleMarkdownPaste(pastedText, null, undefined, undefined, {
+        isAddToBacklog: this.isAddToBacklog(),
+        isAddToBottom: this.isAddToBottom(),
+      })
+      .then(() => {
+        this.stateService.updateInputTxt('');
+      });
   }
 
   @HostListener('document:click', ['$event'])
   onDocumentClick(event: MouseEvent): void {
     const target = event.target as HTMLElement;
     const component = target.closest('add-task-bar');
-    const overlayContainer = target.closest('.cdk-overlay-container');
+    const overlayContainer = target.closest(
+      '.cdk-overlay-container, .enlarged-image-wrapper',
+    );
 
     // If click is outside the component and not on autocomplete or menu options, close it
     if (!component && !overlayContainer && !this.isScheduleDialogOpen()) {
@@ -811,6 +957,7 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
 
   toggleSearchMode(): void {
     this.isSearchMode.update((mode) => !mode);
+    this._noMatchesForTerm.set(null);
     this.focusInput();
   }
 
@@ -949,6 +1096,7 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
       .subscribe({
         next: async (task) => {
           const { DialogEditTaskRepeatCfgComponent } =
+            // eslint-disable-next-line local-rules/no-sibling-feature-ui -- grandfathered feature-boundary debt (#8299)
             await import('../../task-repeat-cfg/dialog-edit-task-repeat-cfg/dialog-edit-task-repeat-cfg.component');
           this._matDialog.open(DialogEditTaskRepeatCfgComponent, {
             data: { task, defaultRemindOption: remindOption },
@@ -989,31 +1137,46 @@ export class AddTaskBarComponent implements AfterViewInit, OnInit, OnDestroy {
       window.clearTimeout(this._focusTimeout);
     }
 
+    const focus = (): void => {
+      const inputElement = this.inputEl()?.nativeElement;
+      if (!inputElement) {
+        return;
+      }
+      inputElement.focus();
+      if (selectAll) {
+        inputElement.select();
+      }
+    };
+
     document.body.focus();
     this.inputEl()?.nativeElement.focus();
-    window.setTimeout(() => this.inputEl()?.nativeElement.focus());
 
-    // Set new timeout
-    if (IS_ANDROID_WEB_VIEW) {
+    if (this._isAndroidWebView) {
+      // Unchanged: this web view needs the repeated blur → focus cycle to raise
+      // the IME reliably, and it has no iOS focusin scroll handler to disturb.
+      window.setTimeout(() => this.inputEl()?.nativeElement.focus());
       this._focusTimeout = window.setTimeout(() => {
         document.body.focus();
-        this.inputEl()?.nativeElement.focus();
-        if (selectAll) {
-          this.inputEl()?.nativeElement.select();
-        }
+        focus();
         this._focusTimeout = undefined;
       }, 200);
-    } else {
-      this._focusTimeout = window.setTimeout(() => {
-        const inputElement = this.inputEl()?.nativeElement;
-        if (inputElement) {
-          inputElement.focus();
-          if (selectAll) {
-            inputElement.select();
-          }
-        }
-      }, 50);
+      return;
     }
+
+    if (selectAll) {
+      this.inputEl()?.nativeElement.select();
+    }
+    // A web view can drop a focus() issued while the bar is still animating in,
+    // so retry once — but only when the field really did not take focus:
+    // re-focusing an already-focused input re-fires the global focusin handler,
+    // which re-runs its scroll-into-view in the middle of the iOS keyboard
+    // animation, one of the sources of the jumping in #9779.
+    this._focusTimeout = window.setTimeout(() => {
+      this._focusTimeout = undefined;
+      if (document.activeElement !== this.inputEl()?.nativeElement) {
+        focus();
+      }
+    }, 50);
   }
 
   toggleNote(): void {

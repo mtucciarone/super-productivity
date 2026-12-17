@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { TabSeqFrontierService } from '../persistence/tab-seq-frontier.service';
 import { RepairOperationService } from './repair-operation.service';
 import {
   MixedSourceOperationBatch,
@@ -73,6 +74,7 @@ describe('RepairOperationService', () => {
     ]);
     mockStateSnapshotService = jasmine.createSpyObj('StateSnapshotService', [
       'getStateSnapshotAsync',
+      'getStateSnapshotForOperationLogAsync',
     ]);
     mockSnackService = jasmine.createSpyObj('SnackService', ['open']);
 
@@ -87,6 +89,9 @@ describe('RepairOperationService', () => {
       Promise.resolve({ clientA: 5 }),
     );
     mockStateSnapshotService.getStateSnapshotAsync.and.resolveTo(
+      mockRepairedState as never,
+    );
+    mockStateSnapshotService.getStateSnapshotForOperationLogAsync.and.resolveTo(
       mockRepairedState as never,
     );
     mockTranslateService.instant.and.callFake((key: string) => key);
@@ -140,7 +145,9 @@ describe('RepairOperationService', () => {
         'sp_op_log',
         jasmine.any(Function),
       );
-      expect(mockStateSnapshotService.getStateSnapshotAsync).toHaveBeenCalled();
+      expect(
+        mockStateSnapshotService.getStateSnapshotForOperationLogAsync,
+      ).toHaveBeenCalled();
       expect(mockOpLogStore.replaceRejectedRepair).toHaveBeenCalledWith({
         staleRepairOpId: 'stale-repair',
         replacementOp: jasmine.objectContaining({
@@ -157,6 +164,33 @@ describe('RepairOperationService', () => {
       expect(alertSpy).not.toHaveBeenCalled();
       expect(seq).toBe(101);
     });
+
+    it('builds from the op-log projection, without task time still pending capture (#11483)', async () => {
+      // The live store already holds time a later time-sync op will carry; a
+      // REPAIR built from it would count that time twice on peers and on replay.
+      const liveState = { task: { ids: ['t1'], entities: { t1: { timeSpent: 600 } } } };
+      const projectedState = {
+        task: { ids: ['t1'], entities: { t1: { timeSpent: 0 } } },
+      };
+      mockStateSnapshotService.getStateSnapshotAsync.and.resolveTo(liveState as never);
+      mockStateSnapshotService.getStateSnapshotForOperationLogAsync.and.resolveTo(
+        projectedState as never,
+      );
+
+      await service.rebaseStaleRepair({
+        staleRepairOpId: 'stale-repair',
+        repairSummary: createRepairSummary({ entityStateFixed: 1 }),
+        clientId: 'test-client',
+        repairBaseServerSeq: 12,
+      });
+
+      const { replacementOp, repairedState } =
+        mockOpLogStore.replaceRejectedRepair.calls.mostRecent().args[0];
+      expect(
+        (replacementOp.payload as { appDataComplete: unknown }).appDataComplete,
+      ).toBe(projectedState);
+      expect(repairedState).toBe(projectedState);
+    });
   });
 
   describe('createRepairOperation', () => {
@@ -165,20 +199,23 @@ describe('RepairOperationService', () => {
 
       await service.createRepairOperation(mockRepairedState, summary, 'test-client');
 
-      expect(mockOpLogStore.appendMixedSourceBatchSkipDuplicates).toHaveBeenCalledWith([
-        {
-          ops: [
-            jasmine.objectContaining({
-              actionType: '[Repair] Auto Repair' as ActionType,
-              opType: OpType.Repair,
-              entityType: 'ALL',
-              clientId: 'test-client',
-              schemaVersion: CURRENT_SCHEMA_VERSION,
-            }),
-          ],
-          source: 'local',
-        },
-      ]);
+      expect(mockOpLogStore.appendMixedSourceBatchSkipDuplicates).toHaveBeenCalledWith(
+        [
+          {
+            ops: [
+              jasmine.objectContaining({
+                actionType: '[Repair] Auto Repair' as ActionType,
+                opType: OpType.Repair,
+                entityType: 'ALL',
+                clientId: 'test-client',
+                schemaVersion: CURRENT_SCHEMA_VERSION,
+              }),
+            ],
+            source: 'local',
+          },
+        ],
+        { archiveYoung: undefined, archiveOld: undefined },
+      );
     });
 
     it('should use the mixed-source batch so the clock is rebased on the durable clock', async () => {
@@ -281,6 +318,26 @@ describe('RepairOperationService', () => {
       );
 
       expect(seq).toBe(77);
+    });
+
+    it('should re-establish the tab seq frontier at the repair seq, clearing prior divergence (#9438)', async () => {
+      // A REPAIR is a full-state baseline: it supersedes earlier ops on
+      // replay and the caller dispatches the repaired state, so a prior
+      // sticky concurrent-tab divergence must not keep saves disabled.
+      const frontier = TestBed.inject(TabSeqFrontierService);
+      frontier.establishFrontier(4);
+      frontier.observeOwnWrite(6); // gap → sticky divergence
+      expect(frontier.hasKnownForeignWrites()).toBe(true);
+
+      mockBatchAppendWithSeq(77);
+      await service.createRepairOperation(
+        mockRepairedState,
+        createRepairSummary(),
+        'test-client',
+      );
+
+      expect(frontier.hasKnownForeignWrites()).toBe(false);
+      expect(frontier.isSaveSafeAt(77)).toBe(true);
     });
 
     it('should throw error if clientId is empty', async () => {

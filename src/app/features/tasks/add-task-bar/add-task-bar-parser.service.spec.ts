@@ -5,6 +5,9 @@ import { ShortSyntaxConfig } from '../../config/global-config.model';
 import { Project } from '../../project/project.model';
 import { Tag } from '../../tag/tag.model';
 import { TaskReminderOptionId } from '../task.model';
+import { findSpringForwardSunday } from '../dst.test-helper';
+import { getDbDateStr } from '../../../util/get-db-date-str';
+import { DateService } from '../../../core/date/date.service';
 
 describe('AddTaskBarParserService', () => {
   let service: AddTaskBarParserService;
@@ -23,6 +26,7 @@ describe('AddTaskBarParserService', () => {
       'updateAttachments',
       'updateDeadline',
       'updateDeadlineRemindOption',
+      'updatePriority',
       'updateRepeatSetting',
       'clearRepeatSetting',
       'updateSyntaxHighlight',
@@ -360,7 +364,65 @@ describe('AddTaskBarParserService', () => {
       });
     });
 
+    describe('Priority Parsing', () => {
+      const parse = (text: string, config: ShortSyntaxConfig): Promise<void> =>
+        service.parseAndUpdateText(
+          text,
+          config,
+          mockProjects,
+          mockTags,
+          mockDefaultProject,
+        );
+
+      it('should set the priority from p1 and strip it from the clean text', async () => {
+        await parse('Fix login bug p1', { ...mockConfig, isEnablePriority: true });
+
+        expect(mockStateService.updatePriority).toHaveBeenCalledWith(3);
+        expect(mockStateService.updateCleanText).toHaveBeenCalledWith('Fix login bug');
+        const highlight =
+          mockStateService.updateSyntaxHighlight.calls.mostRecent().args[0];
+        expect(highlight?.ranges).toEqual([{ type: 'priority', start: 14, end: 16 }]);
+      });
+
+      it('should clear the priority once the token is deleted', async () => {
+        const config = { ...mockConfig, isEnablePriority: true };
+        await parse('Fix login bug p2', config);
+        expect(mockStateService.updatePriority).toHaveBeenCalledWith(2);
+
+        await parse('Fix login bug', config);
+        expect(mockStateService.updatePriority.calls.mostRecent().args).toEqual([null]);
+      });
+
+      it('should leave p1 in the text when the flag is off', async () => {
+        await parse('Fix login bug p1', { ...mockConfig, isEnablePriority: false });
+
+        // No token, no write: a first parse must not clobber a picked priority
+        expect(mockStateService.updatePriority).not.toHaveBeenCalled();
+        expect(mockStateService.updateCleanText).toHaveBeenCalledWith('Fix login bug p1');
+      });
+    });
+
     describe('Deadline Parsing', () => {
+      [
+        { input: '00:00', day: '2030-06-16', time: '00:00' },
+        { input: '02:00', day: '2030-06-16', time: '02:00' },
+        { input: '04:00', day: '2030-06-17', time: '04:00' },
+        { input: '', day: '2030-06-17', time: null },
+      ].forEach(({ input, day, time }) => {
+        it(`keeps the logical day and time of "!2030-06-17 ${input}" with a 04:00 day start`, async () => {
+          TestBed.inject(DateService).setStartOfNextDayDiff('04:00');
+          await service.parseAndUpdateText(
+            `Do taxes !2030-06-17 ${input}`.trimEnd(),
+            mockConfig,
+            mockProjects,
+            mockTags,
+            mockDefaultProject,
+          );
+
+          expect(mockStateService.updateDeadline).toHaveBeenCalledWith(day, time);
+        });
+      });
+
       it('should parse deadline date with !friday', async () => {
         const text = 'Do taxes !friday';
         await service.parseAndUpdateText(
@@ -847,6 +909,20 @@ describe('AddTaskBarParserService', () => {
         expect(service.removeShortSyntaxFromInput(input, 'date')).toBe('Call mom');
       });
 
+      it('should remove an nth-weekday due token whole', async () => {
+        const input = 'Water plants @2monday';
+        await parse(input);
+        expect(service.removeShortSyntaxFromInput(input, 'date')).toBe('Water plants');
+      });
+
+      it('should remove an nth-weekday token with its trailing time', async () => {
+        // The parse consumed "@2monday 3pm" as one due range, so clearing the
+        // date must not orphan "3pm" into the title.
+        const input = 'Call mom @2monday 3pm';
+        await parse(input);
+        expect(service.removeShortSyntaxFromInput(input, 'date')).toBe('Call mom');
+      });
+
       it('should remove a recurrence phrase whole when clearing the date', async () => {
         const input = 'Water plants @every 2 fridays';
         await parse(input);
@@ -915,6 +991,12 @@ describe('AddTaskBarParserService', () => {
         const result = service.removeShortSyntaxFromInput(input, 'date');
         expect(result).toBe('Task content');
       });
+
+      it('should handle an nth-weekday date', async () => {
+        const input = 'Task content @2monday';
+        const result = service.removeShortSyntaxFromInput(input, 'date');
+        expect(result).toBe('Task content');
+      });
     });
 
     describe('deadline removal', () => {
@@ -940,6 +1022,30 @@ describe('AddTaskBarParserService', () => {
         const input = 'Task content !today';
         const result = service.removeShortSyntaxFromInput(input, 'deadline');
         expect(result).toBe('Task content');
+      });
+
+      it('should handle an nth-weekday deadline', async () => {
+        const input = 'Task content !2monday';
+        const result = service.removeShortSyntaxFromInput(input, 'deadline');
+        expect(result).toBe('Task content');
+      });
+    });
+
+    describe('priority removal', () => {
+      it('should remove only standalone p1-p3 tokens', () => {
+        const testCases = [
+          { input: 'Fix bug p1', expected: 'Fix bug' },
+          { input: 'p2 Fix bug', expected: 'Fix bug' },
+          { input: 'Fix p3 bug', expected: 'Fix bug' },
+          { input: 'Fix bug p4', expected: 'Fix bug p4' },
+          { input: 'Fix bug p0', expected: 'Fix bug p0' },
+          { input: 'Fix app1 bug', expected: 'Fix app1 bug' },
+          { input: 'Fix p1x bug', expected: 'Fix p1x bug' },
+        ];
+
+        testCases.forEach(({ input, expected }) => {
+          expect(service.removeShortSyntaxFromInput(input, 'priority')).toBe(expected);
+        });
       });
     });
 
@@ -1197,6 +1303,42 @@ describe('AddTaskBarParserService', () => {
 
       // Date should be passed through without modification
       expect(mockStateService.updateDate).toHaveBeenCalledWith(dateStr, null);
+    });
+
+    it('should parse dates in the given date input locale', async () => {
+      mockStateService.state.and.returnValue({
+        projectId: mockDefaultProject.id,
+        tagIds: [],
+        tagIdsFromTxt: [],
+        newTagTitles: [],
+        date: null,
+        time: null,
+        spent: null,
+        estimate: null,
+        cleanText: null,
+        remindOption: null,
+        attachments: [],
+        repeat: null,
+      });
+
+      await service.parseAndUpdateText(
+        'Task @morgen 15 Uhr',
+        mockConfig,
+        mockProjects,
+        mockTags,
+        mockDefaultProject,
+        undefined,
+        undefined,
+        { language: 'de', isDayFirst: true },
+      );
+
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      expect(mockStateService.updateDate).toHaveBeenCalledWith(
+        getDbDateStr(tomorrow),
+        '15:00',
+      );
+      expect(mockStateService.updateCleanText).toHaveBeenCalledWith('Task');
     });
 
     it('should handle midnight time correctly', async () => {
@@ -1673,6 +1815,40 @@ describe('AddTaskBarParserService', () => {
       deadlineRemindOption: null,
     };
 
+    it('should publish the typed time when the anchor day springs forward', async () => {
+      // Guards the dueTimeStr passthrough: on a DST spring-forward day the
+      // typed time does not exist, so deriving the time from the dueWithTime
+      // timestamp reads back an hour shifted, and that string becomes the
+      // repeat config's startTime. Only a real transition day can tell the
+      // passthrough and the timestamp read-back apart.
+      const gap = findSpringForwardSunday(2026);
+      if (!gap) {
+        // Timezone without a spring-forward transition (UTC, Tokyo).
+        return;
+      }
+      const friday = new Date(gap.sunday);
+      friday.setDate(friday.getDate() - 2);
+      friday.setHours(10, 0, 0, 0);
+      jasmine.clock().install();
+      jasmine.clock().mockDate(friday);
+      try {
+        mockStateService.state.and.returnValue(baseState as any);
+        await service.parseAndUpdateText(
+          `Backup @every sunday ${gap.missingHour}:30am`,
+          cfg,
+          [],
+          [],
+          defaultProject,
+        );
+        expect(mockStateService.updateDate).toHaveBeenCalledWith(
+          getDbDateStr(gap.sunday),
+          `0${gap.missingHour}:30`,
+        );
+      } finally {
+        jasmine.clock().uninstall();
+      }
+    });
+
     it('should set repeat setting from "@every friday"', async () => {
       mockStateService.state.and.returnValue(baseState as any);
       await service.parseAndUpdateText(
@@ -1970,6 +2146,291 @@ describe('AddTaskBarParserService', () => {
     });
   });
 
+  // A pick that lands while a parse is still in flight has to survive it. The
+  // parse publishes state values it fell back to, and reading them before the
+  // await means reading the values the pick has since replaced — with nothing
+  // to correct it afterwards when the pick left the text unchanged, because an
+  // unchanged input queues no parse.
+  //
+  // Runs against the real state service: what has to hold is that the state a
+  // pick writes is still there once the parse lands, which a mocked state()
+  // cannot show.
+  describe('picks against real add bar state', () => {
+    let realState: AddTaskBarStateService;
+    const cfg = {
+      isEnableProject: true,
+      isEnableDue: true,
+      isEnableTag: true,
+    } as ShortSyntaxConfig;
+    const defaultProject = { id: 'default-project', title: 'Default Project' } as Project;
+
+    const parse = (text: string, defaultDate?: string): Promise<void> =>
+      service.parseAndUpdateText(text, cfg, [], [], defaultProject, defaultDate);
+
+    beforeEach(() => {
+      TestBed.resetTestingModule();
+      TestBed.configureTestingModule({
+        providers: [AddTaskBarParserService, AddTaskBarStateService],
+      });
+      service = TestBed.inject(AddTaskBarParserService);
+      realState = TestBed.inject(AddTaskBarStateService);
+    });
+
+    it('should not let a parse that was in flight during a date pick republish the old date', async () => {
+      realState.updateInputTxt('Standup');
+      await parse('Standup');
+      realState.updateDate('2027-03-27');
+
+      // Not awaited: the pick lands while this parse is still waiting for the
+      // chrono-node chunk. There is no due syntax in the text, so the pick
+      // strips nothing and queues no replacement parse — this one is still the
+      // parse that will publish.
+      const inFlight = parse('Standup');
+      service.applyUserDatePick('2027-03-29', null, null);
+      expect(realState.state().date).toBe('2027-03-29');
+
+      await inFlight;
+
+      expect(realState.state().date).toBe('2027-03-29');
+    });
+
+    it('should not let it republish any other value the pick replaced either', async () => {
+      // Same shape, on a control with no date anywhere near it: every value the
+      // parse falls back to came from the snapshot it took before awaiting
+      realState.updateInputTxt('Taxes');
+      realState.updateDeadline('2027-04-01', null);
+      await parse('Taxes');
+
+      const inFlight = parse('Taxes');
+      service.applyUserDeadlinePick('2027-05-01', null, null);
+      expect(realState.state().deadlineDate).toBe('2027-05-01');
+
+      await inFlight;
+
+      expect(realState.state().deadlineDate).toBe('2027-05-01');
+    });
+
+    it('should replace a typed priority token with a menu-picked priority', async () => {
+      realState.updateInputTxt('Fix bug p2 #work');
+      await parse('Fix bug p2 #work');
+      expect(realState.state().priority).toBe(2);
+
+      service.applyUserPriorityPick(3);
+      expect(realState.inputTxt()).toBe('Fix bug #work');
+      expect(realState.state().priority).toBe(3);
+
+      // The stripped text queues a parse that no longer sees a token; it must
+      // not read that as "the user deleted their priority"
+      await parse(realState.inputTxt());
+      expect(realState.state().priority).toBe(3);
+    });
+
+    it('should clear a typed priority token together with the priority', async () => {
+      realState.updateInputTxt('Fix bug p1');
+      await parse('Fix bug p1');
+      expect(realState.state().priority).toBe(3);
+
+      service.applyUserPriorityPick(null);
+      await parse(realState.inputTxt());
+
+      expect(realState.inputTxt()).toBe('Fix bug');
+      expect(realState.state().priority).toBeNull();
+    });
+
+    it('should keep a picked priority while unrelated text is typed', async () => {
+      realState.updateInputTxt('Fix bug');
+      await parse('Fix bug');
+
+      service.applyUserPriorityPick(1);
+      expect(realState.inputTxt()).toBe('Fix bug');
+      realState.updateInputTxt('Fix bug now');
+      await parse('Fix bug now');
+
+      expect(realState.state().priority).toBe(1);
+    });
+
+    it('should keep a priority picked on an empty bar once text is typed', async () => {
+      service.applyUserPriorityPick(3);
+      realState.updateInputTxt('Fix bug');
+      await parse('Fix bug');
+
+      expect(realState.state().priority).toBe(3);
+    });
+
+    it('should drop a typed priority once the text is emptied and retyped', async () => {
+      realState.updateInputTxt('Fix bug p1');
+      await parse('Fix bug p1');
+      expect(realState.state().priority).toBe(3);
+
+      realState.updateInputTxt('');
+      await parse('');
+      realState.updateInputTxt('Other');
+      await parse('Other');
+
+      expect(realState.state().priority).toBeNull();
+    });
+
+    // With the day starting at 04:00, "@2am" typed at 22:00 means tonight, the
+    // late night of logical today. The bar holds logical days, so the chip and
+    // the submit place it on today, not on tomorrow's calendar date (#12012).
+    it('should keep "@2am" typed before midnight on logical today with a custom day start', async () => {
+      spyOn(TestBed.inject(DateService), 'getStartOfNextDayDiffMs').and.returnValue(
+        4 * 60 * 60 * 1000,
+      );
+      jasmine.clock().install();
+      jasmine.clock().mockDate(new Date(2026, 2, 30, 22, 0));
+      try {
+        await parse('Night shift @2am');
+      } finally {
+        jasmine.clock().uninstall();
+      }
+
+      expect(realState.state().date).toBe('2026-03-30');
+      expect(realState.state().time).toBe('02:00');
+    });
+
+    // On the spring-forward Sunday a time just after the day start is less
+    // than the offset past midnight, yet it belongs to that Sunday
+    it('should keep a time just after a custom day start on its day on a spring-forward day', async () => {
+      const gap = findSpringForwardSunday(2026);
+      if (!gap) {
+        // Timezone without a spring-forward transition (UTC, Tokyo).
+        return;
+      }
+      const dayStartHour = gap.missingHour + 2;
+      spyOn(TestBed.inject(DateService), 'getStartOfNextDayDiffMs').and.returnValue(
+        dayStartHour * 60 * 60 * 1000,
+      );
+      const saturdayEvening = new Date(gap.sunday);
+      saturdayEvening.setDate(saturdayEvening.getDate() - 1);
+      saturdayEvening.setHours(20, 0, 0, 0);
+      jasmine.clock().install();
+      jasmine.clock().mockDate(saturdayEvening);
+      try {
+        await parse(`Early run @${dayStartHour}:30am`);
+      } finally {
+        jasmine.clock().uninstall();
+      }
+
+      expect(realState.state().date).toBe(getDbDateStr(gap.sunday));
+      expect(realState.state().time).toBe(`0${dayStartHour}:30`);
+    });
+
+    // Planner: the bar opened for a future day gets that day as default. A bare
+    // time typed there belongs to that day, not to its next occurrence from now.
+    describe('bare time on a future default day', () => {
+      const parseAtWedAfternoon = async (
+        text: string,
+        defaultDate: string,
+      ): Promise<void> => {
+        jasmine.clock().install();
+        jasmine.clock().mockDate(new Date(2026, 5, 10, 16, 0));
+        try {
+          await parse(text, defaultDate);
+        } finally {
+          jasmine.clock().uninstall();
+        }
+      };
+
+      ['Call @3pm', 'Call @15', 'Call @15h'].forEach((text) => {
+        it(`should put "${text}" on the future day`, async () => {
+          await parseAtWedAfternoon(text, '2026-06-14');
+
+          expect(realState.state().date).toBe('2026-06-14');
+          expect(realState.state().time).toBe('15:00');
+        });
+      });
+
+      // 00:00 reads as "no time", but the day must still be the future one
+      it('should put "@midnight" on the future day', async () => {
+        await parseAtWedAfternoon('Call @midnight', '2026-06-14');
+
+        expect(realState.state().date).toBe('2026-06-14');
+        expect(realState.state().time).toBeNull();
+      });
+
+      it('should let an explicit day win over the future day', async () => {
+        await parseAtWedAfternoon('Call @tomorrow 3pm', '2026-06-14');
+
+        expect(realState.state().date).toBe('2026-06-11');
+        expect(realState.state().time).toBe('15:00');
+      });
+
+      it('should still roll a passed time to tomorrow when the default day is today', async () => {
+        await parseAtWedAfternoon('Call @3pm', '2026-06-10');
+
+        expect(realState.state().date).toBe('2026-06-11');
+        expect(realState.state().time).toBe('15:00');
+      });
+    });
+
+    // tagIdsFromTxt holds only the tags the text names, so deleting the whole
+    // #word at once must clear its tag; deleting it character by character
+    // already did, through the "#sho" parse in between (#12207)
+    describe('tags from the text', () => {
+      const tags = [
+        { id: 'shop-id', title: 'shop' } as Tag,
+        { id: 'home-id', title: 'home' } as Tag,
+      ];
+      const parseWithTags = (text: string): Promise<void> =>
+        service.parseAndUpdateText(text, cfg, [], tags, defaultProject);
+
+      it('should clear the tag when its #word is deleted at once', async () => {
+        await parseWithTags('Buy milk #shop');
+        expect(realState.state().tagIdsFromTxt).toEqual(['shop-id']);
+
+        await parseWithTags('Buy milk');
+
+        expect(realState.state().tagIdsFromTxt).toEqual([]);
+      });
+
+      it('should clear the tag when other short syntax is left in the text', async () => {
+        await parseWithTags('Buy milk #shop');
+
+        await parseWithTags('Buy milk 10m');
+
+        expect(realState.state().tagIdsFromTxt).toEqual([]);
+        expect(realState.state().estimate).toBe(10 * 60 * 1000);
+      });
+
+      it('should clear the tag when only a new tag is left in the text', async () => {
+        await parseWithTags('Buy milk #shop');
+
+        await parseWithTags('Buy milk #groceries');
+
+        expect(realState.state().tagIdsFromTxt).toEqual([]);
+        expect(realState.state().newTagTitles).toEqual(['groceries']);
+      });
+
+      it('should keep the tag while its #word stays in the text', async () => {
+        await parseWithTags('Buy milk #shop');
+
+        await parseWithTags('Buy milk #shop 10m');
+
+        expect(realState.state().tagIdsFromTxt).toEqual(['shop-id']);
+      });
+
+      it('should keep only the tags still named when one of two is deleted', async () => {
+        await parseWithTags('Buy milk #shop #home');
+        expect(realState.state().tagIdsFromTxt).toEqual(['shop-id', 'home-id']);
+
+        await parseWithTags('Buy milk #home');
+
+        expect(realState.state().tagIdsFromTxt).toEqual(['home-id']);
+      });
+
+      it('should leave the tags picked in the menu alone', async () => {
+        realState.updateTagIds(['home-id']);
+        await parseWithTags('Buy milk #shop');
+
+        await parseWithTags('Buy milk');
+
+        expect(realState.state().tagIds).toEqual(['home-id']);
+        expect(realState.state().tagIdsFromTxt).toEqual([]);
+      });
+    });
+  });
+
   describe('syntax highlight ranges', () => {
     const cfg = {
       isEnableProject: true,
@@ -2025,6 +2486,29 @@ describe('AddTaskBarParserService', () => {
       const arg = mockStateService.updateSyntaxHighlight.calls.mostRecent().args[0];
       expect(arg?.ranges.length).toBe(1);
       expect(text.slice(arg!.ranges[0].start, arg!.ranges[0].end)).toBe('@every friday');
+      expect(arg!.ranges[0].type).toBe('due');
+    });
+
+    it('should include an nth-weekday token in the due range', async () => {
+      mockStateService.state.and.returnValue(baseState as any);
+      const text = 'Water plants @2monday';
+      await service.parseAndUpdateText(text, cfg, [], [], defaultProject);
+      const arg = mockStateService.updateSyntaxHighlight.calls.mostRecent().args[0];
+      expect(arg?.forText).toBe(text);
+      expect(arg!.ranges.length).toBe(1);
+      expect(text.slice(arg!.ranges[0].start, arg!.ranges[0].end)).toBe('@2monday');
+      expect(arg!.ranges[0].type).toBe('due');
+    });
+
+    it('should include a trailing time in the nth-weekday due range', async () => {
+      // The token owns its absorbed time, so the highlight has to cover both
+      // parts; the clear path deletes exactly this range.
+      mockStateService.state.and.returnValue(baseState as any);
+      const text = 'Call mom @2monday 3pm';
+      await service.parseAndUpdateText(text, cfg, [], [], defaultProject);
+      const arg = mockStateService.updateSyntaxHighlight.calls.mostRecent().args[0];
+      expect(arg!.ranges.length).toBe(1);
+      expect(text.slice(arg!.ranges[0].start, arg!.ranges[0].end)).toBe('@2monday 3pm');
       expect(arg!.ranges[0].type).toBe('due');
     });
 

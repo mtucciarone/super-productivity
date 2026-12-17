@@ -273,7 +273,11 @@ export class SnapshotGenerationService {
             // inserted concurrently, the unique-userId constraint throws
             // P2002 and we treat that as "newer snapshot won".
             try {
-              await tx.userSyncState.create({ data: { userId, ...cacheData } });
+              // `select`: not the blob just written back
+              await tx.userSyncState.create({
+                data: { userId, ...cacheData },
+                select: { userId: true },
+              });
               cacheDelta = compressed.length - previousCachedBytes;
             } catch (err) {
               if ((err as { code?: string }).code !== 'P2002') throw err;
@@ -395,6 +399,18 @@ export class SnapshotGenerationService {
 
         const totalOpsToProcess = targetSeq - startSeq;
         if (totalOpsToProcess > MAX_OPS_FOR_SNAPSHOT) {
+          // Classify deleted restore points before enforcing the replay budget,
+          // without fetching payloads for an otherwise oversized request.
+          if (startSeq === 0) {
+            const retainedOp = await tx.operation.findFirst({
+              where: { userId, serverSeq: { lte: targetSeq } },
+              orderBy: { serverSeq: 'asc' },
+              select: { serverSeq: true },
+            });
+            if (!retainedOp) {
+              throw new Error(`Target sequence ${targetSeq} is no longer available`);
+            }
+          }
           throw new Error(
             `Too many operations to process (${totalOpsToProcess}). ` +
               `Max: ${MAX_OPS_FOR_SNAPSHOT}.`,
@@ -418,6 +434,12 @@ export class SnapshotGenerationService {
             take: BATCH_SIZE,
             select: REPLAY_OPERATION_SELECT,
           });
+
+          // A reset preserves the allocator. An old restore target can therefore
+          // precede all retained history, even after the replacement is uploaded.
+          if (currentSeq === 0 && batchOps.length === 0) {
+            throw new Error(`Target sequence ${targetSeq} is no longer available`);
+          }
 
           const expectedFirstSeq = _resolveExpectedFirstSeq(
             batchOps,

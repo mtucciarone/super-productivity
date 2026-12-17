@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import type { Prisma } from '@prisma/client';
 import { OperationDownloadService } from '../src/sync/services/operation-download.service';
+import { MAX_KEPT_REPAIR_PREFIX_OPS } from '../src/sync/sync.types';
 
 // Mock prisma
 vi.mock('../src/db', () => ({
@@ -110,6 +111,64 @@ const mockOpFindFirst = (
       ),
     );
 
+/**
+ * The latest-full-state lookup is no longer a `findFirst`: it is a `$queryRaw` whose
+ * op_type values are SQL LITERALS, because a generic plan cannot prove a partial-index
+ * predicate built from bind parameters, and this statement provably always goes generic
+ * (full reasoning on latestCausalFullStateSql).
+ *
+ * So the mock BRANCHES on the statement rather than resolving one value: `tx.$queryRaw`
+ * also serves unrelated reads in some tests, and handing those rows to the full-state
+ * parser would silently yield a snapshot at `serverSeq: undefined` instead of failing.
+ */
+const FULL_STATE_SQL_MARKER = 'repair_base_server_seq';
+
+const mockTxQueryRaw = (
+  fullStateOp: { serverSeq: number; clientId?: string; opType?: string } | null = null,
+  otherRows: unknown = [],
+): ReturnType<typeof vi.fn> =>
+  vi.fn().mockImplementation((query: unknown) => {
+    const q = query as { sql?: string; strings?: readonly string[] } | undefined;
+    const text = q?.sql ?? (q?.strings ?? []).join('');
+    if (!text.includes(FULL_STATE_SQL_MARKER)) return Promise.resolve(otherRows);
+    return Promise.resolve(
+      fullStateOp
+        ? [
+            {
+              server_seq: fullStateOp.serverSeq,
+              client_id: fullStateOp.clientId ?? 'client-1',
+              op_type: fullStateOp.opType ?? 'SYNC_IMPORT',
+            },
+          ]
+        : [],
+    );
+  });
+
+/**
+ * The full-state lookup's statement, as PostgreSQL receives it. Text and values are
+ * returned separately because that split IS the assertion: the op_type names must live in
+ * the TEXT, where `operator_predicate_proof` can match them against the partial index's
+ * predicate, and must never appear in `values` — which is exactly where a well-meaning
+ * "parameterize everything" refactor would move them, silently restoring a backward walk
+ * of the user's whole history.
+ */
+const fullStateStatement = (
+  spy: ReturnType<typeof vi.fn>,
+): { text: string; values: unknown[] } => {
+  const textOf = (q: unknown): string => {
+    const sql = q as { sql?: string; strings?: readonly string[] } | undefined;
+    return sql?.sql ?? (sql?.strings ?? []).join('');
+  };
+  const call = spy.mock.calls.find(([q]: unknown[]) =>
+    textOf(q).includes(FULL_STATE_SQL_MARKER),
+  );
+  if (!call) throw new Error('the full-state lookup was never issued');
+  return {
+    text: textOf(call[0]),
+    values: (call[0] as { values?: unknown[] }).values ?? [],
+  };
+};
+
 describe('OperationDownloadService', () => {
   let service: OperationDownloadService;
 
@@ -128,6 +187,7 @@ describe('OperationDownloadService', () => {
     const setupTransactionMock = (mockFn: (tx: any) => Promise<any>) => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn(),
             findMany: vi.fn(),
@@ -167,9 +227,10 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: mockOpFindFirst(null, 1),
-            findMany: vi.fn().mockResolvedValue([]),
+            findMany: vi.fn().mockResolvedValue([createMockOpRow(1)]),
           },
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 5 }),
@@ -181,8 +242,7 @@ describe('OperationDownloadService', () => {
       const result = await service.getOpsSinceWithSeq(1, 0);
 
       expect(result.gapDetected).toBe(false);
-      // sinceSeq=0 → the indexed minSeq findFirst (orderBy asc) must be skipped;
-      // only the full-state lookup (orderBy desc) runs.
+      // A nonempty first page needs neither gap detection nor an empty-account check.
       expect(capturedTx.operation.findFirst).not.toHaveBeenCalledWith(
         expect.objectContaining({ orderBy: { serverSeq: 'asc' } }),
       );
@@ -193,6 +253,7 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn(),
             findMany: vi.fn(),
@@ -224,6 +285,7 @@ describe('OperationDownloadService', () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any, options: any) => {
         capturedOptions = options;
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue([]),
@@ -237,7 +299,10 @@ describe('OperationDownloadService', () => {
 
       await service.getOpsSinceWithSeq(1, 0);
 
-      expect(capturedOptions).toEqual({ timeout: 60000 });
+      expect(capturedOptions).toEqual({
+        timeout: 60000,
+        isolationLevel: 'RepeatableRead',
+      });
       expect(capturedTx.operation.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           select: EXPECTED_OPERATION_DOWNLOAD_SELECT,
@@ -250,6 +315,7 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue([]),
@@ -263,18 +329,13 @@ describe('OperationDownloadService', () => {
 
       await service.getOpsSinceWithSeq(1, 10);
 
-      expect(capturedTx.operation.findFirst).toHaveBeenCalledWith({
-        where: {
-          userId: 1,
-          serverSeq: { lte: 20 },
-          OR: [
-            { opType: { in: ['SYNC_IMPORT', 'BACKUP_IMPORT'] } },
-            { opType: 'REPAIR', repairBaseServerSeq: { not: null } },
-          ],
-        },
-        orderBy: { serverSeq: 'desc' },
-        select: { serverSeq: true, clientId: true },
-      });
+      const fullState = fullStateStatement(capturedTx.$queryRaw);
+      expect(fullState.values).toEqual([1, 20]);
+      // Literals, not binds. A generic plan has no Consts to prove the partial
+      // index's predicate against, and this statement always goes generic.
+      expect(fullState.text).toContain("'SYNC_IMPORT'");
+      expect(fullState.text).toContain("'BACKUP_IMPORT'");
+      expect(fullState.text).not.toContain('$3');
       expect(capturedTx.operation.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({
@@ -302,6 +363,7 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: mockOpFindFirst(null, 7),
             findMany: vi.fn().mockResolvedValue([]),
@@ -346,7 +408,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 60 }),
           },
-          $queryRaw: vi.fn(),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50, clientId: 'snapshot-author' }, []),
         };
         return fn(capturedTx);
       });
@@ -372,6 +434,7 @@ describe('OperationDownloadService', () => {
       vi.mocked(prisma.$transaction).mockImplementation(
         async (fn: (tx: Prisma.TransactionClient) => Promise<unknown>) =>
           fn({
+            $queryRaw: mockTxQueryRaw(null),
             operation: {
               findFirst: vi.fn().mockResolvedValue(null),
               findMany: vi.fn().mockResolvedValue([
@@ -395,6 +458,7 @@ describe('OperationDownloadService', () => {
     it('should detect gap when client is ahead of server', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue([]),
@@ -415,6 +479,7 @@ describe('OperationDownloadService', () => {
       let capturedTx: any;
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn(),
             findMany: vi.fn(),
@@ -436,6 +501,7 @@ describe('OperationDownloadService', () => {
     it('should detect gap when requested seq is purged', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             // No full-state op (desc → null); minSeq is 50 (asc → 50).
             findFirst: mockOpFindFirst(null, 50),
@@ -474,9 +540,9 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 100 }),
           },
-          $queryRaw: vi
-            .fn()
-            .mockResolvedValue([{ client_id: 'snapshot-author', max_counter: 1n }]),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50, clientId: 'snapshot-author' }, [
+            { client_id: 'snapshot-author', max_counter: 1n },
+          ]),
         };
         return fn(mockTx);
       });
@@ -496,6 +562,7 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue(mockOps),
@@ -517,6 +584,7 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         capturedTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue([]),
@@ -532,18 +600,13 @@ describe('OperationDownloadService', () => {
       expect(
         capturedTx.userSyncState.findUnique.mock.invocationCallOrder[0],
       ).toBeLessThan(capturedTx.operation.findFirst.mock.invocationCallOrder[0]);
-      expect(capturedTx.operation.findFirst).toHaveBeenCalledWith({
-        where: {
-          userId: 1,
-          serverSeq: { lte: 42 },
-          OR: [
-            { opType: { in: ['SYNC_IMPORT', 'BACKUP_IMPORT'] } },
-            { opType: 'REPAIR', repairBaseServerSeq: { not: null } },
-          ],
-        },
-        orderBy: { serverSeq: 'desc' },
-        select: { serverSeq: true, clientId: true },
-      });
+      const fullState = fullStateStatement(capturedTx.$queryRaw);
+      expect(fullState.values).toEqual([1, 42]);
+      // Literals, not binds. A generic plan has no Consts to prove the partial
+      // index's predicate against, and this statement always goes generic.
+      expect(fullState.text).toContain("'SYNC_IMPORT'");
+      expect(fullState.text).toContain("'BACKUP_IMPORT'");
+      expect(fullState.text).not.toContain('$3');
       expect(capturedTx.operation.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: {
@@ -585,7 +648,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 50 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue([]),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50 }, []),
         };
         return fn(mockTx);
       });
@@ -603,6 +666,7 @@ describe('OperationDownloadService', () => {
 
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue(mockOps),
@@ -641,7 +705,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 60 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue([{ client_id: 'a', max_counter: 5n }]),
+          $queryRaw: mockTxQueryRaw(snapshotOp, [{ client_id: 'a', max_counter: 5n }]),
         };
         return fn(capturedTx);
       });
@@ -668,7 +732,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 60 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue([
+          $queryRaw: mockTxQueryRaw(snapshotOp, [
             { client_id: 'client-1', max_counter: 15n },
             { client_id: 'client-2', max_counter: 5n },
             { client_id: 'client-3', max_counter: 8n },
@@ -692,9 +756,141 @@ describe('OperationDownloadService', () => {
       });
     });
 
+    describe('ops before a causal REPAIR', () => {
+      // A device with unsynced edits drops an incoming causal REPAIR and relies
+      // on having applied the ops before it, so the skip must not hide them.
+      const download = async (opts: {
+        opType: string;
+        sinceSeq: number;
+        minSeq: number;
+        fullStateOpBetween?: boolean;
+        repairSeq?: number;
+        firstReturnedSeq?: number;
+      }): Promise<{ startedAfter: number; clock: unknown; gap: boolean }> => {
+        let startedAfter = -1;
+        const repairSeq = opts.repairSeq ?? 50;
+        const queryRaw = mockTxQueryRaw(
+          { serverSeq: repairSeq, opType: opts.opType },
+          opts.fullStateOpBetween ? [{ server_seq: 20 }] : [],
+        );
+        vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) =>
+          fn({
+            operation: {
+              findFirst: mockOpFindFirst(null, opts.minSeq),
+              findMany: vi.fn().mockImplementation(async (args: any) => {
+                startedAfter = args.where.serverSeq.gt;
+                return [createMockOpRow(opts.firstReturnedSeq ?? startedAfter + 1)];
+              }),
+            },
+            userSyncState: {
+              findUnique: vi.fn().mockResolvedValue({ lastSeq: repairSeq + 10 }),
+            },
+            // Every other raw read here is the full-state-op-in-between probe.
+            $queryRaw: queryRaw,
+          }),
+        );
+        const result = await service.getOpsSinceWithSeq(1, opts.sinceSeq);
+        expect(result.latestSnapshotSeq).toBe(repairSeq);
+        // The probe, when issued, asks strictly between the cursor and the REPAIR.
+        const probe = queryRaw.mock.calls
+          .map(([q]: unknown[]) => q as { sql?: string; values?: unknown[] })
+          .find((q) => !(q.sql ?? '').includes(FULL_STATE_SQL_MARKER));
+        if (probe) expect(probe.values).toEqual([1, opts.sinceSeq, repairSeq]);
+        return {
+          startedAfter,
+          clock: result.snapshotVectorClock,
+          gap: result.gapDetected,
+        };
+      };
+
+      it('sends them to a device that synced before, while they are retained', async () => {
+        const { startedAfter, clock, gap } = await download({
+          opType: 'REPAIR',
+          sinceSeq: 10,
+          minSeq: 1,
+        });
+        expect(startedAfter).toBe(10);
+        // Nothing was skipped, so there is no skipped-ops clock to aggregate.
+        expect(clock).toBeUndefined();
+        expect(gap).toBe(false);
+      });
+
+      it('sends them when the retained history starts right after the cursor', async () => {
+        expect(
+          (await download({ opType: 'REPAIR', sinceSeq: 10, minSeq: 11 })).startedAfter,
+        ).toBe(10);
+      });
+
+      it('skips to the REPAIR once part of them is pruned', async () => {
+        expect(
+          (await download({ opType: 'REPAIR', sinceSeq: 10, minSeq: 12 })).startedAfter,
+        ).toBe(49);
+      });
+
+      it('skips to the REPAIR when another full-state op lies in between', async () => {
+        expect(
+          (
+            await download({
+              opType: 'REPAIR',
+              sinceSeq: 10,
+              minSeq: 1,
+              fullStateOpBetween: true,
+            })
+          ).startedAfter,
+        ).toBe(49);
+      });
+
+      it('skips to the REPAIR when it is further ahead than the cap', async () => {
+        const repairSeq = 10 + MAX_KEPT_REPAIR_PREFIX_OPS;
+        expect(
+          (await download({ opType: 'REPAIR', sinceSeq: 10, minSeq: 1, repairSeq }))
+            .startedAfter,
+        ).toBe(10);
+        expect(
+          (await download({ opType: 'REPAIR', sinceSeq: 9, minSeq: 1, repairSeq }))
+            .startedAfter,
+        ).toBe(repairSeq - 1);
+      });
+
+      it('reports a hole in the retained ops as a gap', async () => {
+        const result = await download({
+          opType: 'REPAIR',
+          sinceSeq: 10,
+          minSeq: 1,
+          firstReturnedSeq: 13,
+        });
+        expect(result.startedAfter).toBe(10);
+        // The client then restarts from 0 and is moved to the REPAIR, as before.
+        expect(result.gap).toBe(true);
+      });
+
+      it('keeps sending them page by page until the REPAIR', async () => {
+        for (const sinceSeq of [10, 30, 48]) {
+          expect(
+            (await download({ opType: 'REPAIR', sinceSeq, minSeq: 1 })).startedAfter,
+          ).toBe(sinceSeq);
+        }
+      });
+
+      it('skips to the REPAIR for a new device', async () => {
+        expect(
+          (await download({ opType: 'REPAIR', sinceSeq: 0, minSeq: 1 })).startedAfter,
+        ).toBe(49);
+      });
+
+      for (const opType of ['SYNC_IMPORT', 'BACKUP_IMPORT']) {
+        it(`still skips the ops before a ${opType}`, async () => {
+          expect((await download({ opType, sinceSeq: 10, minSeq: 1 })).startedAfter).toBe(
+            49,
+          );
+        });
+      }
+    });
+
     it('should use persisted full-state vector clock when it matches the snapshot op', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50, clientId: 'snapshot-author' }),
           operation: {
             findFirst: vi.fn().mockResolvedValue({
               serverSeq: 50,
@@ -731,6 +927,7 @@ describe('OperationDownloadService', () => {
     it('should fall back to aggregate when persisted clock is malformed', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50, clientId: 'snapshot-author' }),
           operation: {
             findFirst: vi.fn().mockResolvedValue({
               serverSeq: 50,
@@ -768,6 +965,7 @@ describe('OperationDownloadService', () => {
     it('should fall back to aggregate when latestFullStateSeq does not match the snapshot op', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50, clientId: 'snapshot-author' }),
           operation: {
             findFirst: vi.fn().mockResolvedValue({
               serverSeq: 50,
@@ -807,7 +1005,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 20 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue([
+          $queryRaw: mockTxQueryRaw({ serverSeq: 10 }, [
             { client_id: 'a', max_counter: 3n },
             { client_id: 'b', max_counter: 5n },
             { client_id: 'c', max_counter: 2n },
@@ -840,7 +1038,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 20 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue([]),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 10 }, []),
         };
         return fn(mockTx);
       });
@@ -859,7 +1057,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 20 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue([
+          $queryRaw: mockTxQueryRaw({ serverSeq: 10 }, [
             { client_id: 'x', max_counter: 0n },
             { client_id: 'y', max_counter: 1n },
             { client_id: 'z', max_counter: 99999999n },
@@ -891,9 +1089,9 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 10 }),
           },
-          $queryRaw: vi
-            .fn()
-            .mockResolvedValue([{ client_id: 'solo-client', max_counter: 42n }]),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 5 }, [
+            { client_id: 'solo-client', max_counter: 42n },
+          ]),
         };
         return fn(mockTx);
       });
@@ -922,7 +1120,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 60 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue(clockRows),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50 }, clockRows),
         };
         return fn(mockTx);
       });
@@ -958,7 +1156,10 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 60 }),
           },
-          $queryRaw: vi.fn().mockResolvedValue(clockRows),
+          $queryRaw: mockTxQueryRaw(
+            { serverSeq: 50, clientId: 'snapshot-author' },
+            clockRows,
+          ),
         };
         return fn(mockTx);
       });
@@ -984,7 +1185,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 70 }),
           },
-          $queryRaw: vi.fn(),
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50 }, []),
         };
         return fn(capturedTx);
       });
@@ -1008,7 +1209,7 @@ describe('OperationDownloadService', () => {
           userSyncState: {
             findUnique: vi.fn().mockResolvedValue({ lastSeq: 20 }),
           },
-          $queryRaw: vi.fn(),
+          $queryRaw: mockTxQueryRaw(null, []),
         };
         return fn(capturedTx);
       });
@@ -1022,6 +1223,7 @@ describe('OperationDownloadService', () => {
     it('should not optimize when client is already past snapshot', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw({ serverSeq: 50 }),
           operation: {
             findFirst: vi.fn().mockResolvedValue({ serverSeq: 50 }), // Snapshot at 50
             findMany: vi.fn().mockResolvedValue([createMockOpRow(61)] as any),
@@ -1042,6 +1244,7 @@ describe('OperationDownloadService', () => {
     it('should return latestSeq as 0 when no sync state exists', async () => {
       vi.mocked(prisma.$transaction).mockImplementation(async (fn: any) => {
         const mockTx = {
+          $queryRaw: mockTxQueryRaw(null),
           operation: {
             findFirst: vi.fn().mockResolvedValue(null),
             findMany: vi.fn().mockResolvedValue([]),
@@ -1069,7 +1272,7 @@ describe('OperationDownloadService', () => {
 
       expect(result).toBe(42);
       expect(prisma.userSyncState.findUnique).toHaveBeenCalledWith({
-        where: { userId: 1 },
+        where: { userId: 1, user: { operations: { some: {} } } },
         select: { lastSeq: true },
       });
     });

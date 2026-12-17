@@ -11,9 +11,14 @@ import { CdkDrag, CdkDragDrop, CdkDropList } from '@angular/cdk/drag-drop';
 import { SimpleCounter, SimpleCounterType } from '../simple-counter.model';
 import { SimpleCounterService } from '../simple-counter.service';
 import { DateService } from '../../../core/date/date.service';
+import {
+  getAvoidDayCleanCheck,
+  getAvoidStartDayStr,
+  isAvoidHabit,
+} from '../get-simple-counter-streak-duration';
 import { GlobalTrackingIntervalService } from '../../../core/global-tracking-interval/global-tracking-interval.service';
 import { T } from '../../../t.const';
-import { TranslateModule } from '@ngx-translate/core';
+import { TranslatePipe } from '@ngx-translate/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatDialog } from '@angular/material/dialog';
@@ -26,6 +31,7 @@ import { moveItemInArray } from '../../../util/move-item-in-array';
 import { dragDelayForTouch } from '../../../util/input-intent';
 import { LocaleDatePipe } from 'src/app/ui/pipes/locale-date.pipe';
 import { DateTimeFormatService } from 'src/app/core/date-time-format/date-time-format.service';
+import { DIALOG_AUTO_FOCUS_TYPING } from '../../../util/dialog-auto-focus';
 
 interface HabitDay {
   str: string;
@@ -39,7 +45,7 @@ interface HabitDay {
   standalone: true,
   imports: [
     CommonModule,
-    TranslateModule,
+    TranslatePipe,
     MatButtonModule,
     MatIconModule,
     MatTooltipModule,
@@ -72,6 +78,15 @@ export class HabitTrackerComponent {
   dragDelayForTouch = dragDelayForTouch;
 
   dayOffset = signal(0);
+
+  private _avoidDayCleanChecks = computed(() => {
+    const todayStr = this._globalTrackingIntervalService.todayDateStr();
+    return new Map(
+      this.simpleCounters()
+        .filter((counter) => isAvoidHabit(counter))
+        .map((counter) => [counter.id, getAvoidDayCleanCheck(counter, todayStr)]),
+    );
+  });
 
   days = computed(() => {
     const days: HabitDay[] = [];
@@ -147,6 +162,16 @@ export class HabitTrackerComponent {
       this._isLongPress = false;
       return;
     }
+    // An avoid streak starts at the first entry; a tap before it would move the
+    // start back and turn the days in between into clean days.
+    if (isAvoidHabit(counter)) {
+      const startDayStr =
+        getAvoidStartDayStr(counter.countOnDay || {}) ??
+        this._globalTrackingIntervalService.todayDateStr();
+      if (date < startDayStr) {
+        return;
+      }
+    }
 
     const currentValue = this.getVal(counter, date);
 
@@ -154,8 +179,11 @@ export class HabitTrackerComponent {
       counter.type === SimpleCounterType.ClickCounter ||
       counter.type === SimpleCounterType.RepeatedCountdownReminder
     ) {
-      // Increment for ClickCounters on left click
-      const newVal = currentValue + 1;
+      // Simple completion habits toggle, so a mis-click can be undone by clicking
+      // again (#9970). Goal-based counters keep incrementing past their goal;
+      // exact corrections there go through the right-click/long-press dialog.
+      const newVal =
+        this.isSimpleCompletion(counter) && currentValue > 0 ? 0 : currentValue + 1;
       this._simpleCounterService.setCounterForDate(counter.id, date, newVal);
     } else {
       // For StopWatch or others, open dialog on left click
@@ -226,11 +254,25 @@ export class HabitTrackerComponent {
   }
 
   isSimpleCompletion(counter: SimpleCounter): boolean {
-    // Simple completion: ClickCounter type with no specific goal or goal of 1
+    // Simple completion: a habit tracked as a streak whose goal is a single click.
+    // Streak tracking is required because the settings dialog clears streakMinValue
+    // whenever streaks are off, which would otherwise render plain tallies (the
+    // shipped "Coffee Counter" default) as a checkmark and hide their count.
     return (
       counter.type === SimpleCounterType.ClickCounter &&
+      !!counter.isTrackStreaks &&
+      // in avoid mode a click is a slip, not a completion
+      !isAvoidHabit(counter) &&
       (!counter.streakMinValue || counter.streakMinValue === 1)
     );
+  }
+
+  isDone(counter: SimpleCounter, day: string): boolean {
+    const isAvoidDayClean = this._avoidDayCleanChecks().get(counter.id);
+    if (isAvoidDayClean) {
+      return isAvoidDayClean(day);
+    }
+    return this.getVal(counter, day) >= (counter.streakMinValue || 1);
   }
 
   getVal(counter: SimpleCounter, day: string): number {
@@ -278,6 +320,7 @@ export class HabitTrackerComponent {
     };
 
     this._matDialog.open(DialogSimpleCounterEditSettingsComponent, {
+      autoFocus: DIALOG_AUTO_FOCUS_TYPING,
       data: { simpleCounter: newHabit },
       restoreFocus: true,
       width: '600px',

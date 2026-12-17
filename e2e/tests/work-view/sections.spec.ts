@@ -9,9 +9,9 @@ import { expect, test } from '../../fixtures/test.fixture';
  */
 test.describe('Sections', () => {
   /**
-   * Create a fresh project and navigate to it. Avoids
-   * `createAndGoToTestProject()` which hits a strict-mode `.nav-children`
-   * violation when both Projects and Tags trees are expanded.
+   * Create a fresh project and navigate to it. Takes a per-test project name,
+   * which `createAndGoToTestProject()` does not offer. (Its strict-mode
+   * `.nav-children` violation is fixed, so it is no longer a reason to avoid it.)
    */
   const setupTestProject = async (
     workViewPage: import('../../pages/work-view.page').WorkViewPage,
@@ -37,7 +37,7 @@ test.describe('Sections', () => {
     await trigger.waitFor({ state: 'visible', timeout: 10000 });
     await trigger.click();
     await page
-      .locator('work-context-menu')
+      .locator('.work-context-menu-panel')
       .first()
       .waitFor({ state: 'visible', timeout: 5000 });
   };
@@ -265,7 +265,7 @@ test.describe('Sections', () => {
     await expect(section).toBeVisible();
 
     // Open the section's per-section menu and click Edit.
-    await section.locator('button[mat-icon-button]').click();
+    await section.getByRole('button', { name: 'Section options', exact: true }).click();
     await page.getByRole('menuitem', { name: 'Edit' }).click();
 
     const dialog = page.locator('mat-dialog-container');
@@ -293,7 +293,7 @@ test.describe('Sections', () => {
     const section = sectionByTitle(page, 'Doomed');
     await expect(section).toBeVisible();
 
-    await section.locator('button[mat-icon-button]').click();
+    await section.getByRole('button', { name: 'Section options', exact: true }).click();
     await page.getByRole('menuitem', { name: 'Delete' }).click();
 
     const confirm = page.locator('dialog-confirm');
@@ -346,6 +346,35 @@ test.describe('Sections', () => {
     await expect(
       noSectionTaskList.locator('task').filter({ hasText: 'Movable' }),
     ).toHaveCount(0);
+  });
+
+  test('snaps a section dragged onto the Done list back without an error (#10866)', async ({
+    page,
+    workViewPage,
+    projectPage,
+    taskPage,
+  }) => {
+    // The fixture fails the test on any page error, which is how the
+    // TypeError drop() threw on `groupTagId` showed.
+    await setupTestProject(workViewPage, projectPage);
+    await workViewPage.addTask('Finished');
+    await taskPage.markTaskAsDone(page.locator('task').filter({ hasText: 'Finished' }));
+    const doneList = page.locator('task-list.tour-doneList');
+    await expect(doneList.locator('task').filter({ hasText: 'Finished' })).toBeVisible();
+
+    await openProjectContextMenu(page);
+    await clickAddSection(page);
+    await submitPromptDialog(page, 'Dragged');
+    const section = sectionByTitle(page, 'Dragged');
+    await expect(section).toBeVisible();
+
+    await cdkDragTo(page, section.locator('.collapsible-title'), doneList);
+    // The drag has ended once CDK has animated its preview away.
+    await expect(page.locator('.cdk-drag-preview, .cdk-drag-placeholder')).toHaveCount(0);
+
+    await expect(section).toBeVisible();
+    await expect(page.locator('.section-container')).toHaveCount(1);
+    await expect(doneList.locator('task')).toHaveCount(1);
   });
 
   test('reorders tasks within a section via drag and drop', async ({
@@ -462,6 +491,115 @@ test.describe('Sections', () => {
     await expect(right.locator('task')).toHaveCount(3);
   });
 
+  test('drops into a collapsed section and reorders across it', async ({
+    page,
+    workViewPage,
+    projectPage,
+  }) => {
+    await setupTestProject(workViewPage, projectPage);
+    await disableAnimations(page);
+
+    for (const title of ['Target', 'Source']) {
+      await openProjectContextMenu(page);
+      await clickAddSection(page);
+      await submitPromptDialog(page, title);
+    }
+
+    const target = sectionByTitle(page, 'Target');
+    const source = sectionByTitle(page, 'Source');
+    await expect(target).toBeVisible();
+    await expect(source).toBeVisible();
+
+    await workViewPage.addTask('Unsectioned');
+    const unsectioned = page
+      .locator('.no-section task')
+      .filter({ hasText: 'Unsectioned' });
+    await cdkDragTo(
+      page,
+      unsectioned.locator('done-toggle').first(),
+      source.locator('task-list'),
+    );
+    await expect(source.locator('task').filter({ hasText: 'Unsectioned' })).toBeVisible();
+
+    await workViewPage.addTask('From main');
+    const fromMain = page.locator('.no-section task').filter({ hasText: 'From main' });
+    await workViewPage.addTask('From source');
+    const fromSource = page
+      .locator('.no-section task')
+      .filter({ hasText: 'From source' });
+    await cdkDragTo(
+      page,
+      fromSource.locator('done-toggle').first(),
+      source.locator('task-list'),
+    );
+    await expect(source.locator('task').filter({ hasText: 'From source' })).toBeVisible();
+
+    await target.locator('.collapsible-header').click();
+    await expect(target.locator('.collapsible-panel')).toBeHidden();
+    const collapsedHeader = target.locator('.collapsible-header');
+
+    await cdkDragTo(page, fromMain.locator('done-toggle').first(), collapsedHeader);
+    await expect(target.locator('.collapsible-title')).toHaveText('Target (1)');
+    await cdkDragTo(
+      page,
+      source
+        .locator('task')
+        .filter({ hasText: 'From source' })
+        .locator('done-toggle')
+        .first(),
+      collapsedHeader,
+    );
+
+    await expect(target.locator('.collapsible-title')).toHaveText('Target (2)');
+    await expect(source.locator('task').filter({ hasText: 'From source' })).toHaveCount(
+      0,
+    );
+
+    await collapsedHeader.click();
+    await expect(target.locator('.collapsible-panel')).toBeVisible();
+    const targetTaskTitles = (await target.locator('task .task-title').allTextContents())
+      .map((title) => title.trim())
+      .filter(Boolean);
+    // The collapsed list renders no rows. Each drop is anchored after the
+    // section's last task, so the tasks land in drop order.
+    expect(targetTaskTitles).toEqual([
+      expect.stringContaining('From main'),
+      expect.stringContaining('From source'),
+    ]);
+    await collapsedHeader.click();
+    await expect(target.locator('.collapsible-panel')).toBeHidden();
+
+    // The menu trigger sits under the drop-target overlay. Opening it must
+    // not expand the section.
+    await target.hover();
+    await collapsedHeader.getByRole('button', { name: 'Section options' }).click();
+    const sectionMenu = page.getByRole('menu');
+    await expect(sectionMenu).not.toHaveClass(/mat-menu-panel-animating/);
+    await expect(sectionMenu.getByRole('menuitem', { name: 'Edit' })).toBeVisible();
+    await expect(sectionMenu.getByRole('menuitem', { name: 'Delete' })).toBeVisible();
+    await expect(target.locator('.collapsible-panel')).toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(sectionMenu).toBeHidden();
+
+    // The collapsed header is also nested in the section reorder list. A
+    // section drag must pass through the task-list predicate and still reorder
+    // the outer list rather than entering the task path.
+    await cdkDragTo(page, source.locator('.collapsible-title'), collapsedHeader);
+    await expect(page.locator('.section-container').nth(0)).toContainText('Source');
+    await expect(page.locator('.section-container').nth(1)).toContainText('Target');
+
+    // The collapsed section's title is its cdkDragHandle. The overlay must
+    // not take the pointerdown, or this drag never starts.
+    await cdkDragTo(
+      page,
+      target.locator('.collapsible-title'),
+      source.locator('.collapsible-header'),
+    );
+    await expect(page.locator('.section-container').nth(0)).toContainText('Target');
+    await expect(page.locator('.section-container').nth(1)).toContainText('Source');
+    await expect(target.locator('.collapsible-panel')).toBeHidden();
+  });
+
   test('drags a task back out of a section into the main list', async ({
     page,
     workViewPage,
@@ -508,6 +646,90 @@ test.describe('Sections', () => {
     await expect(section.locator('task').filter({ hasText: 'Roundtrip' })).toHaveCount(0);
   });
 
+  test('moves a task to the top and bottom of its section via keyboard (#8049)', async ({
+    page,
+    workViewPage,
+    testPrefix,
+  }) => {
+    await workViewPage.waitForTaskList();
+    const names = ['Alpha', 'Beta', 'Gamma'].map((name) => `${testPrefix}-${name}`);
+    for (const name of names) {
+      await workViewPage.addTask(name);
+    }
+
+    // Seed the section through the store so the starting order is exact:
+    // dragging into a section is not deterministic under headless CDK.
+    const sectionId = `${testPrefix}-section`;
+    const isSeeded = await page.evaluate(
+      ({ id, titles }) => {
+        type TaskLike = { id: string; title: string };
+        type StoreLike = {
+          dispatch: (action: unknown) => void;
+          subscribe: (next: (state: unknown) => void) => { unsubscribe: () => void };
+        };
+        const store = (window as unknown as { __e2eTestHelpers?: { store?: StoreLike } })
+          .__e2eTestHelpers?.store;
+        if (!store) return false;
+        let state: { tasks?: { entities?: Record<string, TaskLike | undefined> } } = {};
+        store.subscribe((value) => (state = value as typeof state)).unsubscribe();
+        const tasks = Object.values(state.tasks?.entities ?? {});
+        const taskIds = titles.map((title) => tasks.find((t) => t?.title === title)?.id);
+        if (taskIds.some((taskId) => !taskId)) return false;
+
+        store.dispatch({
+          type: '[Section] Add Section',
+          section: {
+            id,
+            contextId: 'TODAY',
+            contextType: 'TAG',
+            title: 'Box',
+            isExpanded: true,
+            taskIds: [],
+          },
+          meta: {
+            isPersistent: true,
+            entityType: 'SECTION',
+            entityId: id,
+            opType: 'CRT',
+          },
+        });
+        taskIds.forEach((taskId, i) =>
+          store.dispatch({
+            type: '[Section] Add Task to Section',
+            sectionId: id,
+            taskId,
+            afterTaskId: i ? taskIds[i - 1] : null,
+            sourceSectionId: null,
+            meta: {
+              isPersistent: true,
+              entityType: 'SECTION',
+              entityId: id,
+              opType: 'MOV',
+            },
+          }),
+        );
+        return true;
+      },
+      { id: sectionId, titles: names },
+    );
+    expect(isSeeded).toBe(true);
+
+    const section = sectionByTitle(page, 'Box');
+    const sectionTitles = section.locator('task task-title');
+    await expect(sectionTitles).toHaveText([/Alpha/, /Beta/, /Gamma/]);
+
+    const gamma = section.locator('task').filter({ hasText: names[2] });
+    await gamma.focus();
+    await expect(gamma).toBeFocused();
+    await page.keyboard.press('Control+Alt+ArrowUp');
+    await expect(sectionTitles).toHaveText([/Gamma/, /Alpha/, /Beta/]);
+
+    // the component re-focuses the moved task asynchronously
+    await expect(gamma).toBeFocused();
+    await page.keyboard.press('Control+Alt+ArrowDown');
+    await expect(sectionTitles).toHaveText([/Alpha/, /Beta/, /Gamma/]);
+  });
+
   test('sections persist across a page reload', async ({
     page,
     workViewPage,
@@ -530,5 +752,52 @@ test.describe('Sections', () => {
     await projectPage.navigateToProjectByName('Test Project');
 
     await expect(sectionByTitle(page, 'Persistent')).toBeVisible({ timeout: 10000 });
+  });
+  test('header "+" adds a task straight into the section', async ({
+    page,
+    workViewPage,
+    projectPage,
+  }) => {
+    await setupTestProject(workViewPage, projectPage);
+    await workViewPage.addTask('Outside');
+
+    await openProjectContextMenu(page);
+    await clickAddSection(page);
+    await submitPromptDialog(page, 'Errands');
+
+    const section = sectionByTitle(page, 'Errands');
+    await section
+      .getByRole('button', { name: 'Add task to Errands', exact: true })
+      .click();
+    const input = section.locator('add-task-bar .main-input');
+    await input.fill('Inside');
+    await input.press('Enter');
+
+    await expect(section.locator('task .task-title')).toHaveText(['Inside']);
+    await expect(page.locator('.no-section task .task-title')).toHaveText([/Outside$/]);
+  });
+
+  test('header "+" on another section moves the open add bar in one click', async ({
+    page,
+    workViewPage,
+    projectPage,
+  }) => {
+    await setupTestProject(workViewPage, projectPage);
+    for (const title of ['Errands', 'Chores']) {
+      await openProjectContextMenu(page);
+      await clickAddSection(page);
+      await submitPromptDialog(page, title);
+    }
+    const errands = sectionByTitle(page, 'Errands');
+    const chores = sectionByTitle(page, 'Chores');
+
+    await errands
+      .getByRole('button', { name: 'Add task to Errands', exact: true })
+      .click();
+    await expect(errands.locator('add-task-bar')).toBeVisible();
+    await chores.getByRole('button', { name: 'Add task to Chores', exact: true }).click();
+
+    await expect(chores.locator('add-task-bar')).toBeVisible();
+    await expect(errands.locator('add-task-bar')).toHaveCount(0);
   });
 });

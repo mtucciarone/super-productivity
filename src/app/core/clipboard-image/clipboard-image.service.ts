@@ -2,6 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { IS_ELECTRON } from '../../app.constants';
 import { SnackService } from '../snack/snack.service';
 import { T } from '../../t.const';
+// eslint-disable-next-line @typescript-eslint/no-restricted-imports -- grandfathered layer-boundary debt
 import { GlobalConfigService } from '../../features/config/global-config.service';
 import { getDefaultClipboardImagesPath } from '../../util/get-default-clipboard-images-path';
 import { MIME_TYPE_EXTENSIONS } from '../../../../electron/shared-with-frontend/mime-type-mapping.const';
@@ -16,6 +17,15 @@ export const pathToFileUrl = (filePath: string): string => {
   return normalized.startsWith('/')
     ? `file://${encodeURI(normalized)}`
     : `file:///${encodeURI(normalized)}`;
+};
+
+/** Whether a file URL names a direct child of the configured image folder. */
+export const isCustomClipboardImageUrl = (url: string, imagePath: string): boolean => {
+  if (!imagePath || !url.startsWith('file:///')) return false;
+  const base = pathToFileUrl(imagePath).replace(/\/+$/, '') + '/';
+  if (!url.startsWith(base)) return false;
+  const name = url.slice(base.length);
+  return /^clip-[a-z0-9-]+\.(?:png|jpe?g|gif|webp|svg|bmp)$/i.test(name);
 };
 
 const DB_NAME = 'sp-clipboard-images';
@@ -382,11 +392,22 @@ export class ClipboardImageService {
    * Resolves any clipboard image URL to a blob: URL safe for use in Angular [src] bindings.
    * Handles both indexeddb:// (web) and file:/// clipboard-image paths (Electron).
    */
+  isResolvableClipboardImageUrl(url: string): boolean {
+    const customPath = this._globalConfigService.clipboardImages()?.imagePath;
+    return (
+      this.isIndexedDbUrl(url) ||
+      (IS_ELECTRON &&
+        url.startsWith('file:///') &&
+        (url.includes('/clipboard-images/') ||
+          (!!customPath && isCustomClipboardImageUrl(url, customPath))))
+    );
+  }
+
   async resolveClipboardImageUrl(url: string): Promise<string | null> {
     if (this.isIndexedDbUrl(url)) {
       return this.resolveIndexedDbUrl(url);
     }
-    if (IS_ELECTRON && url.startsWith('file:///') && url.includes('/clipboard-images/')) {
+    if (IS_ELECTRON && this.isResolvableClipboardImageUrl(url)) {
       const filename = url.split('/').pop() ?? '';
       const id = filename.replace(/\.[^.]+$/, '');
       if (!id) return null;
@@ -442,7 +463,7 @@ export class ClipboardImageService {
       return null;
     }
 
-    const id = preferredId || this._generateImageId();
+    const id = preferredId || this.generateImageId();
     const mimeType = blob.type || 'image/png';
 
     return IS_ELECTRON
@@ -466,7 +487,8 @@ export class ClipboardImageService {
     return `${INDEXEDDB_PROTOCOL}${id}`;
   }
 
-  private _generateImageId(): string {
+  /** New storage id; custom image folders only resolve files named like this. */
+  generateImageId(): string {
     const timestamp = Date.now();
     const random = Math.random().toString(36).substring(2, 10);
     return `clip-${timestamp}-${random}`;

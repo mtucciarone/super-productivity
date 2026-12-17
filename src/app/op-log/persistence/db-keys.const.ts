@@ -6,7 +6,6 @@
  */
 
 import { ArchiveModel } from '../../features/time-tracking/time-tracking.model';
-import { CompleteBackup } from '../sync-exports';
 
 /** Database name */
 export const DB_NAME = 'SUP_OPS';
@@ -18,8 +17,10 @@ export const DB_NAME = 'SUP_OPS';
  * `archive_pending` reducer checkpoint, version 9 protects the
  * `reducerRejectedAt` replay quarantine, and version 10 protects schema-v3
  * replacement LWW operations from readers that would treat them as patches.
+ * Version 11 removes the obsolete User Profiles data store and therefore also
+ * prevents older builds from opening the migrated database.
  */
-export const DB_VERSION = 10;
+export const DB_VERSION = 11;
 
 /** Object store names */
 export const STORE_NAMES = {
@@ -35,8 +36,6 @@ export const STORE_NAMES = {
   ARCHIVE_YOUNG: 'archive_young' as const,
   /** Archive old - older archived tasks (>= 21 days) */
   ARCHIVE_OLD: 'archive_old' as const,
-  /** Profile data - stores complete backups for user profile switching */
-  PROFILE_DATA: 'profile_data' as const,
   /** Client ID - sync device identity (singleton, key = SINGLETON_KEY) */
   CLIENT_ID: 'client_id' as const,
   /** Small persistence metadata records derived from ops */
@@ -68,6 +67,13 @@ export const RAW_REBUILD_INCOMPLETE_META_KEY = 'raw_rebuild_incomplete' as const
  */
 export const RAW_REBUILD_RECOVERY_META_KEY = 'raw_rebuild_recovery' as const;
 
+/**
+ * Meta key listing the ops a large catch-up applied without op rows. Written in
+ * one transaction with the state cache that contains them, so a re-download
+ * before the provider cursor is durable still recognizes them as applied.
+ */
+export const CATCH_UP_LEDGER_META_KEY = 'catch_up_ledger' as const;
+
 /** Versioned marker for the one-time legacy terminal remote failure repair. */
 export const LEGACY_TERMINAL_REMOTE_FAILURES_MIGRATION_META_KEY =
   'legacy_terminal_remote_failures_migration' as const;
@@ -88,14 +94,5 @@ export const OPS_INDEXES = {
 export interface ArchiveStoreEntry {
   id: typeof SINGLETON_KEY;
   data: ArchiveModel;
-  lastModified: number;
-}
-
-/**
- * Entry stored in the profile_data object store.
- */
-export interface ProfileDataStoreEntry {
-  id: string;
-  data: CompleteBackup<any>;
   lastModified: number;
 }

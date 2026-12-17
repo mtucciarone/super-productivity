@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
@@ -22,6 +23,8 @@ class FocusModeForegroundService : Service() {
         const val ACTION_SKIP = "com.superproductivity.ACTION_SKIP_FOCUS"
         const val ACTION_COMPLETE = "com.superproductivity.ACTION_COMPLETE_FOCUS"
         const val ACTION_TIMER_COMPLETE = "com.superproductivity.ACTION_TIMER_COMPLETE_FOCUS"
+        const val ACTION_UPDATE_TASK = "com.superproductivity.ACTION_UPDATE_FOCUS_TASK"
+        const val ACTION_ADJUST_TASK = "com.superproductivity.ACTION_ADJUST_FOCUS_TASK"
 
         const val EXTRA_TITLE = "title"
         const val EXTRA_TASK_TITLE = "task_title"
@@ -29,6 +32,46 @@ class FocusModeForegroundService : Service() {
         const val EXTRA_REMAINING_MS = "remaining_ms"
         const val EXTRA_IS_BREAK = "is_break"
         const val EXTRA_IS_PAUSED = "is_paused"
+        const val EXTRA_TASK_ID = "task_id"
+        const val EXTRA_TASK_TIME_SPENT_MS = "task_time_spent_ms"
+        const val EXTRA_TASK_TIME_DELTA_MS = "task_time_delta_ms"
+        const val EXTRA_TASK_IS_TRACKING = "task_is_tracking"
+        const val EXTRA_TASK_UPDATE_SEQUENCE = "task_update_sequence"
+
+        private val taskClock = FocusTaskClock()
+        private data class TaskUpdate(
+            val taskId: String?,
+            val timeSpentMs: Long,
+            val isTracking: Boolean,
+            val sequence: Long
+        )
+        private var pendingTaskUpdate: TaskUpdate? = null
+        private var taskUpdateSequence = 0L
+
+        @Synchronized
+        internal fun stageTaskUpdate(taskId: String?, timeSpentMs: Long, isTracking: Boolean): Long {
+            val sequence = ++taskUpdateSequence
+            pendingTaskUpdate = TaskUpdate(taskId, timeSpentMs, isTracking, sequence)
+            return sequence
+        }
+
+        @Synchronized
+        internal fun attachPendingTaskUpdate(intent: Intent) {
+            val update = pendingTaskUpdate ?: return
+            intent.putExtra(EXTRA_TASK_ID, update.taskId)
+            intent.putExtra(EXTRA_TASK_TIME_SPENT_MS, update.timeSpentMs)
+            intent.putExtra(EXTRA_TASK_IS_TRACKING, update.isTracking)
+            intent.putExtra(EXTRA_TASK_UPDATE_SEQUENCE, update.sequence)
+            pendingTaskUpdate = null
+        }
+
+        @Synchronized
+        private fun clearPendingTaskUpdate(sequence: Long) {
+            if (pendingTaskUpdate?.sequence == sequence) pendingTaskUpdate = null
+        }
+
+        internal fun taskSnapshot(): FocusTaskClock.Snapshot =
+            taskClock.snapshot(SystemClock.elapsedRealtime())
 
         @Volatile
         var isRunning: Boolean = false
@@ -136,6 +179,11 @@ class FocusModeForegroundService : Service() {
         }
     }
 
+    // Newest start delivered to this instance; every stop passes it to
+    // stopSelf(startId) so a start queued meanwhile survives (#12047). Also
+    // used outside onStartCommand (focus completion runnable), hence a field.
+    private var lastStartId = 0
+
     override fun onCreate() {
         super.onCreate()
         Log.d(TAG, "Service created")
@@ -143,18 +191,26 @@ class FocusModeForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.d(TAG, "onStartCommand: action=${intent?.action}")
+        lastStartId = startId
+        val isTaskClockAction =
+            intent?.action == ACTION_UPDATE_TASK || intent?.action == ACTION_ADJUST_TASK
+        if (!isTaskClockAction) {
+            Log.d(TAG, "onStartCommand: action=${intent?.action}")
+        }
 
         // Android documents successful startForeground() as the safe path
         // after startForegroundService(). Promote before handling actions so
-        // newly started services satisfy that contract.
-        if (!ensureForegroundNotification()) {
+        // newly started services satisfy that contract. A task-only update
+        // on an already running service changes no notification state.
+        if (!isTaskClockAction || !isRunning) {
+            if (!ensureForegroundNotification()) {
+                clearStartPending()
+                reportForegroundFailure()
+                stopAfterForegroundFailure(startId)
+                return START_NOT_STICKY
+            }
             clearStartPending()
-            reportForegroundFailure()
-            stopAfterForegroundFailure(startId)
-            return START_NOT_STICKY
         }
-        clearStartPending()
 
         when (intent?.action) {
             ACTION_START -> {
@@ -168,6 +224,17 @@ class FocusModeForegroundService : Service() {
                 remainingMs = intent.getLongExtra(EXTRA_REMAINING_MS, 0L)
                 isBreak = intent.getBooleanExtra(EXTRA_IS_BREAK, false)
                 isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, false)
+                // The bridge attaches an update made before this START. An
+                // ordinary START without one preserves the existing task clock.
+                if (intent.hasExtra(EXTRA_TASK_UPDATE_SEQUENCE)) {
+                    taskClock.update(
+                        intent.getStringExtra(EXTRA_TASK_ID),
+                        intent.getLongExtra(EXTRA_TASK_TIME_SPENT_MS, 0L),
+                        SystemClock.elapsedRealtime(),
+                        intent.getBooleanExtra(EXTRA_TASK_IS_TRACKING, true)
+                    )
+                }
+                taskClock.setFocusPaused(isPaused, SystemClock.elapsedRealtime())
 
                 if (!startFocusMode()) {
                     reportForegroundFailure()
@@ -179,7 +246,7 @@ class FocusModeForegroundService : Service() {
             ACTION_UPDATE -> {
                 if (!isRunning) {
                     Log.d(TAG, "Ignoring ACTION_UPDATE - service not running")
-                    stopForegroundAndSelf()
+                    stopForegroundAndSelf(TAG, lastStartId)
                     return START_NOT_STICKY
                 }
                 title = intent.getStringExtra(EXTRA_TITLE) ?: title
@@ -190,6 +257,7 @@ class FocusModeForegroundService : Service() {
                 lastUpdateTimestamp = System.currentTimeMillis()
                 remainingMs = newRemainingMs
                 isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, isPaused)
+                taskClock.setFocusPaused(isPaused, SystemClock.elapsedRealtime())
                 isBreak = intent.getBooleanExtra(EXTRA_IS_BREAK, isBreak)
                 taskTitle = intent.getStringExtra(EXTRA_TASK_TITLE) ?: taskTitle
 
@@ -197,18 +265,57 @@ class FocusModeForegroundService : Service() {
                 updateNotification()
             }
 
+            // Sent by NotificationActionReceiver: freeze/unfreeze the countdown
+            // and task clock at tap time so no time accrues while the WebView
+            // is gone; Angular reconciles from the queued action (#10683).
+            ACTION_PAUSE, ACTION_RESUME -> {
+                if (!isRunning) {
+                    Log.d(TAG, "Ignoring ${intent.action} - service not running")
+                    stopForegroundAndSelf(TAG, lastStartId)
+                    return START_NOT_STICKY
+                }
+                setPausedFromNotification(intent.action == ACTION_PAUSE)
+            }
+
+            ACTION_UPDATE_TASK -> {
+                if (isRunning) {
+                    taskClock.update(
+                        intent.getStringExtra(EXTRA_TASK_ID),
+                        intent.getLongExtra(EXTRA_TASK_TIME_SPENT_MS, 0L),
+                        SystemClock.elapsedRealtime(),
+                        intent.getBooleanExtra(EXTRA_TASK_IS_TRACKING, true)
+                    )
+                    clearPendingTaskUpdate(intent.getLongExtra(EXTRA_TASK_UPDATE_SEQUENCE, -1L))
+                } else {
+                    stopForegroundAndSelf(TAG, lastStartId)
+                }
+            }
+
+            ACTION_ADJUST_TASK -> {
+                if (isRunning) {
+                    intent.getStringExtra(EXTRA_TASK_ID)?.let { taskId ->
+                        taskClock.adjust(
+                            taskId,
+                            intent.getLongExtra(EXTRA_TASK_TIME_DELTA_MS, 0L)
+                        )
+                    }
+                } else {
+                    stopForegroundAndSelf(TAG, lastStartId)
+                }
+            }
+
             ACTION_STOP -> {
                 if (isRunning) {
                     stopFocusMode()
                 } else {
                     Log.d(TAG, "Ignoring STOP action - service not running")
-                    stopForegroundAndSelf()
+                    stopForegroundAndSelf(TAG, lastStartId)
                 }
             }
 
             else -> {
                 Log.d(TAG, "Service started without action, stopping")
-                stopForegroundAndSelf()
+                stopForegroundAndSelf(TAG, lastStartId)
             }
         }
 
@@ -251,8 +358,12 @@ class FocusModeForegroundService : Service() {
     }
 
     private fun startFocusMode(): Boolean {
-        Log.d(TAG, "Starting focus mode: title=$title, durationMs=$durationMs, remainingMs=$remainingMs, isBreak=$isBreak, isPaused=$isPaused")
-        FocusModeNotificationHelper.cancelCompletionNotification(this)
+        Log.d(TAG, "Starting focus mode: durationMs=$durationMs, remainingMs=$remainingMs, isBreak=$isBreak, isPaused=$isPaused")
+        // Don't clear the completion notification here. The app starts the next
+        // session right after one ends (the break after a work session, the next
+        // work session after a Pomodoro break), and cancelling a notification
+        // also stops its sound: that silenced both alarms (#10794). The next
+        // completion replaces it (same id), and tapping it dismisses it.
 
         isRunning = true
         hasNotifiedCompletion = false
@@ -269,13 +380,9 @@ class FocusModeForegroundService : Service() {
         return true
     }
 
-    private fun stopForegroundAndSelf() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
     private fun stopAfterForegroundFailure(startId: Int) {
         isRunning = false
+        taskClock.clear()
         handler.removeCallbacks(completionRunnable)
         title = ""
         taskTitle = null
@@ -300,6 +407,7 @@ class FocusModeForegroundService : Service() {
         Log.d(TAG, "Stopping focus mode")
 
         isRunning = false
+        taskClock.clear()
         handler.removeCallbacks(completionRunnable)
 
         // Clear the mirrored state so a stale session can't be recovered after
@@ -310,8 +418,20 @@ class FocusModeForegroundService : Service() {
         isPaused = false
         lastUpdateTimestamp = 0
 
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopForegroundAndSelf(TAG, lastStartId)
+    }
+
+    private fun setPausedFromNotification(paused: Boolean) {
+        if (paused == isPaused) return
+        // Sample before flipping isPaused: liveRemainingMs() only advances
+        // while running. Anchor before remainingMs (see ACTION_START).
+        val live = liveRemainingMs()
+        lastUpdateTimestamp = System.currentTimeMillis()
+        remainingMs = live
+        isPaused = paused
+        taskClock.setFocusPaused(paused, SystemClock.elapsedRealtime())
+        scheduleCompletionCheck()
+        updateNotification()
     }
 
     private fun updateNotification(): Boolean {
@@ -339,7 +459,7 @@ class FocusModeForegroundService : Service() {
     }
 
     private fun onTimerComplete() {
-        Log.d(TAG, "Timer completed! isBreak=$isBreak, title=$title")
+        Log.d(TAG, "Timer completed! isBreak=$isBreak")
         hasNotifiedCompletion = true
 
         // Show high-priority completion notification with sound.
@@ -377,6 +497,7 @@ class FocusModeForegroundService : Service() {
         super.onDestroy()
         Log.d(TAG, "Service destroyed")
         isRunning = false
+        taskClock.clear()
         // Heal a never-promoted start: if the service was created but torn down
         // before onStartCommand cleared it, drop the stale flag so the next cold
         // stop uses stopService() rather than needlessly re-spawning the service.

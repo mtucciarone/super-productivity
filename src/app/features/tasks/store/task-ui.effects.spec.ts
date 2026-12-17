@@ -1,5 +1,6 @@
+import { PLAINSPACE_TYPE } from '../../issue/issue.const';
 import { TestBed } from '@angular/core/testing';
-import { of, Subject, take } from 'rxjs';
+import { defer, of, Subject, take } from 'rxjs';
 import { TaskUiEffects } from './task-ui.effects';
 import { MockStore, provideMockStore } from '@ngrx/store/testing';
 import { TaskService } from '../task.service';
@@ -22,8 +23,12 @@ import { Action } from '@ngrx/store';
 import { LayoutService } from '../../../core-ui/layout/layout.service';
 import { DateService } from '../../../core/date/date.service';
 import { HydrationStateService } from '../../../op-log/apply/hydration-state.service';
-import { selectUnplannedDeadlineTasksForToday } from './task.selectors';
+import {
+  selectTaskEntities,
+  selectUnplannedDeadlineTasksForToday,
+} from './task.selectors';
 import { Banner } from '../../../core/banner/banner.model';
+import { TaskMultiSelectService } from '../task-multi-select.service';
 
 describe('TaskUiEffects', () => {
   let effects: TaskUiEffects;
@@ -95,6 +100,10 @@ describe('TaskUiEffects', () => {
 
       TestBed.configureTestingModule({
         providers: [
+          {
+            provide: TaskMultiSelectService,
+            useValue: { isBulkFeedbackSuppressed: () => false },
+          },
           TaskUiEffects,
           { provide: LOCAL_ACTIONS, useValue: actions$ },
           provideMockStore({
@@ -154,6 +163,10 @@ describe('TaskUiEffects', () => {
 
       TestBed.configureTestingModule({
         providers: [
+          {
+            provide: TaskMultiSelectService,
+            useValue: { isBulkFeedbackSuppressed: () => false },
+          },
           TaskUiEffects,
           { provide: LOCAL_ACTIONS, useValue: actions$ },
           provideMockStore({
@@ -275,6 +288,79 @@ describe('TaskUiEffects', () => {
     });
   });
 
+  describe('taskDoneSound$', () => {
+    let doneCountSubscriptions: number;
+    let doneSound: string | null;
+
+    beforeEach(() => {
+      doneCountSubscriptions = 0;
+      doneSound = null;
+      actions$ = new Subject<Action>();
+      TestBed.configureTestingModule({
+        providers: [
+          {
+            provide: TaskMultiSelectService,
+            useValue: { isBulkFeedbackSuppressed: () => false },
+          },
+          TaskUiEffects,
+          { provide: LOCAL_ACTIONS, useValue: actions$ },
+          provideMockStore({
+            initialState: {},
+            selectors: [{ selector: selectTaskEntities, value: {} }],
+          }),
+          { provide: SnackService, useValue: {} },
+          { provide: TaskService, useValue: {} },
+          { provide: NavigateToTaskService, useValue: {} },
+          { provide: LayoutService, useValue: {} },
+          {
+            provide: WorkContextService,
+            useValue: {
+              flatDoneTodayNr$: defer(() => {
+                doneCountSubscriptions++;
+                return of(3);
+              }),
+            },
+          },
+          { provide: NotifyService, useValue: {} },
+          { provide: BannerService, useValue: {} },
+          {
+            provide: GlobalConfigService,
+            useValue: { sound$: defer(() => of({ doneSound, volume: 0 })) },
+          },
+          { provide: Router, useValue: {} },
+        ],
+      });
+      effects = TestBed.inject(TaskUiEffects);
+    });
+
+    // The count scans every task; holding it subscribed re-ran that scan on
+    // every time-tracking tick even though only a done action reads it.
+    it('does not subscribe to the done count unless a sound will play', () => {
+      const sub = effects.taskDoneSound$.subscribe();
+      actions$.next(
+        TaskSharedActions.updateTask({
+          task: { id: 'task-123', changes: { isDone: true } },
+        }),
+      );
+
+      expect(doneCountSubscriptions).toBe(0);
+      sub.unsubscribe();
+    });
+
+    it('reads the done count once per done action when a sound plays', () => {
+      doneSound = 'ding.mp3';
+      const sub = effects.taskDoneSound$.subscribe();
+      actions$.next(
+        TaskSharedActions.updateTask({
+          task: { id: 'task-123', changes: { isDone: true } },
+        }),
+      );
+
+      expect(doneCountSubscriptions).toBe(1);
+      sub.unsubscribe();
+    });
+  });
+
   describe('snackDelete$', () => {
     const createMockTaskWithSubTasks = (
       overrides: Partial<TaskWithSubTasks> = {},
@@ -284,7 +370,10 @@ describe('TaskUiEffects', () => {
       ...overrides,
     });
 
+    let isSearchEnabled: boolean;
+
     beforeEach(() => {
+      isSearchEnabled = true;
       actions$ = new Subject<Action>();
       snackServiceMock = jasmine.createSpyObj('SnackService', ['open']);
       taskServiceMock = jasmine.createSpyObj('TaskService', ['setSelectedId']);
@@ -295,6 +384,10 @@ describe('TaskUiEffects', () => {
 
       TestBed.configureTestingModule({
         providers: [
+          {
+            provide: TaskMultiSelectService,
+            useValue: { isBulkFeedbackSuppressed: () => false },
+          },
           TaskUiEffects,
           { provide: LOCAL_ACTIONS, useValue: actions$ },
           provideMockStore({
@@ -316,7 +409,10 @@ describe('TaskUiEffects', () => {
           },
           {
             provide: GlobalConfigService,
-            useValue: { sound$: of({ doneSound: null }) },
+            useValue: {
+              sound$: of({ doneSound: null }),
+              appFeatures: () => ({ isSearchEnabled }),
+            },
           },
           { provide: Router, useValue: jasmine.createSpyObj('Router', ['navigate']) },
         ],
@@ -374,6 +470,46 @@ describe('TaskUiEffects', () => {
       expect(snackServiceMock.open).toHaveBeenCalled();
       sub.unsubscribe();
     });
+
+    const deletedSnackMsg = (task: TaskWithSubTasks): string => {
+      const sub = effects.snackDelete$.subscribe();
+      actions$.next(TaskSharedActions.deleteTask({ task }));
+      sub.unsubscribe();
+      return (snackServiceMock.open.calls.mostRecent().args[0] as SnackParams)
+        .msg as string;
+    };
+
+    it('points to Search, which still finds the deleted task', () => {
+      expect(deletedSnackMsg(createMockTaskWithSubTasks({ title: 'Real task' }))).toBe(
+        T.F.TASK.S.DELETED_FIND_IN_SEARCH,
+      );
+    });
+
+    it('points to History when Search is turned off', () => {
+      isSearchEnabled = false;
+      expect(deletedSnackMsg(createMockTaskWithSubTasks({ title: 'Real task' }))).toBe(
+        T.F.TASK.S.DELETED_FIND_IN_HISTORY,
+      );
+    });
+
+    it('hints for a blank-titled parent kept by its subtasks (it is trashed)', () => {
+      expect(
+        deletedSnackMsg(
+          createMockTaskWithSubTasks({
+            title: '',
+            subTasks: [createMockTask({ id: 'sub', title: 'Real subtask' })],
+          }),
+        ),
+      ).toBe(T.F.TASK.S.DELETED_FIND_IN_SEARCH);
+    });
+
+    it('gives no trash hint for a Plainspace task, which is not trashed', () => {
+      expect(
+        deletedSnackMsg(
+          createMockTaskWithSubTasks({ title: 'Shared', issueType: PLAINSPACE_TYPE }),
+        ),
+      ).toBe(T.F.TASK.S.DELETED);
+    });
   });
 
   describe('goToProjectSnack$', () => {
@@ -396,6 +532,10 @@ describe('TaskUiEffects', () => {
 
       TestBed.configureTestingModule({
         providers: [
+          {
+            provide: TaskMultiSelectService,
+            useValue: { isBulkFeedbackSuppressed: () => false },
+          },
           TaskUiEffects,
           { provide: LOCAL_ACTIONS, useValue: actions$ },
           provideMockStore({
@@ -504,6 +644,10 @@ describe('TaskUiEffects', () => {
 
       TestBed.configureTestingModule({
         providers: [
+          {
+            provide: TaskMultiSelectService,
+            useValue: { isBulkFeedbackSuppressed: () => false },
+          },
           TaskUiEffects,
           { provide: LOCAL_ACTIONS, useValue: actions$ },
           provideMockStore({

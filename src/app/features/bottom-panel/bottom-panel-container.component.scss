@@ -30,27 +30,10 @@
     height: 6px;
     background-color: var(--bottom-panel-handle);
     border-radius: 3px;
-    transition: background-color 0.2s ease;
+    transition: background-color var(--transition-duration-m) ease;
 
     :host-context(.dragging) & {
       background-color: var(--bottom-panel-handle-active);
-    }
-  }
-
-  .close-btn {
-    display: none; // Hidden by default to keep task panel autofocus behavior unchanged.
-  }
-
-  &.has-close-btn {
-    justify-content: center;
-
-    .close-btn {
-      display: inline-flex;
-      position: absolute;
-      right: 4px;
-      top: 50%;
-      transform: translateY(-50%);
-      pointer-events: auto;
     }
   }
 }

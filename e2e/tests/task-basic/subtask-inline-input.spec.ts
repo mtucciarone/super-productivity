@@ -107,10 +107,10 @@ test.describe('Subtask inline input', () => {
     await expect(subTask).toBeFocused();
   });
 
-  // On desktop (this suite runs mouse-primary Chrome), click-away cancels the
-  // draft — commit-on-blur is scoped to touch (#8791/#8856), where the
-  // soft-keyboard Enter is unreliable. Desktop commits via Enter or the button.
-  test('discards a typed draft when it loses focus on desktop', async ({
+  // On desktop (this suite runs mouse-primary Chrome), click-away neither
+  // commits nor discards a draft with text: commit-on-blur is scoped to touch
+  // (#8791/#8856), and losing focus must not throw typed text away.
+  test('keeps a typed draft when it loses focus on desktop', async ({
     page,
     workViewPage,
     taskPage,
@@ -130,8 +130,79 @@ test.describe('Subtask inline input', () => {
     await draftInput.fill('Blurred subtask');
     await page.locator('body').click({ position: { x: 10, y: 10 } });
 
+    await expect(draftInput).toHaveValue('Blurred subtask');
+    await expect(draftInput).not.toBeFocused();
+    await expect(parentTask.locator('.sub-tasks task')).toHaveCount(0);
+
+    // ...and the draft can still be committed after coming back to it.
+    await draftInput.click();
+    await page.keyboard.press('Enter');
+    await expect(parentTask.locator('.sub-tasks task')).toHaveCount(1);
+  });
+
+  test('discards an empty draft when it loses focus on desktop', async ({
+    page,
+    workViewPage,
+    taskPage,
+  }) => {
+    await workViewPage.waitForTaskList();
+    await workViewPage.addTask('Parent task');
+
+    const parentTask = taskPage.getTaskByText('Parent task');
+    await expect(parentTask).toBeVisible();
+
+    await parentTask.focus();
+    await page.keyboard.press('a');
+    await expect(parentTask.locator('.e2e-add-subtask-input')).toBeFocused();
+
+    await page.locator('body').click({ position: { x: 10, y: 10 } });
+
     await expect(parentTask.locator('.e2e-add-subtask-input')).toHaveCount(0);
     await expect(parentTask.locator('.sub-tasks task')).toHaveCount(0);
-    await expect(parentTask).not.toContainText('Blurred subtask');
+  });
+
+  // With a typed draft open in the detail panel, clicking the panel's "Add
+  // subtask" button again adds the typed subtask (like the draft's own submit
+  // button) and keeps the draft open and focused for the next one.
+  test('adds the typed draft when "Add subtask" is clicked again in the detail panel', async ({
+    page,
+    workViewPage,
+    taskPage,
+  }) => {
+    await workViewPage.waitForTaskList();
+    await workViewPage.addTask('Parent task');
+
+    await taskPage.openTaskDetail(taskPage.getTaskByText('Parent task'));
+    const panel = page.locator('task-detail-panel');
+    // Let the panel's deferred open-time auto-focus land first (see
+    // planner-add-subtask-from-detail.spec.ts).
+    await expect
+      .poll(async () =>
+        page.evaluate(() => !!document.activeElement?.closest('task-detail-panel')),
+      )
+      .toBe(true);
+
+    const addSubtaskBtn = panel.locator('.add-btn').filter({ hasText: 'Add subtask' });
+    await addSubtaskBtn.click();
+
+    const draftInput = panel.locator('.e2e-add-subtask-input');
+    await expect(draftInput).toBeFocused();
+    await draftInput.fill('First subtask');
+
+    await addSubtaskBtn.click();
+
+    await expect(panel.locator('.sub-tasks task task-title')).toHaveText([
+      'First subtask',
+    ]);
+    await expect(draftInput).toHaveValue('');
+    await expect(draftInput).toBeFocused();
+
+    await draftInput.fill('Second subtask');
+    await addSubtaskBtn.click();
+
+    await expect(panel.locator('.sub-tasks task task-title')).toHaveText([
+      'First subtask',
+      'Second subtask',
+    ]);
   });
 });

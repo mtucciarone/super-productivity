@@ -1,93 +1,133 @@
+import { NO_ERRORS_SCHEMA, signal, WritableSignal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { By } from '@angular/platform-browser';
-import {
-  TranslateLoader,
-  TranslateModule,
-  TranslateNoOpLoader,
-} from '@ngx-translate/core';
-import { of } from 'rxjs';
 import { Store } from '@ngrx/store';
-import { MatDialog } from '@angular/material/dialog';
-import { signal } from '@angular/core';
+import { TranslateService, provideTranslateService } from '@ngx-translate/core';
+import { provideNoopAnimations } from '@angular/platform-browser/animations';
 import { BoardComponent } from './board.component';
 import { BoardPanelComponent } from '../board-panel/board-panel.component';
-import { DEFAULT_BOARDS, EISENHOWER_MATRIX_BOARD_ID } from '../boards.const';
 import { BoardCfg } from '../boards.model';
-import { selectAllTagIds } from '../../tag/store/tag.reducer';
-import { IMPORTANT_TAG, IN_PROGRESS_TAG, URGENT_TAG } from '../../tag/tag.const';
-import { TaskService } from '../../tasks/task.service';
-import {
-  selectAllTasksInActiveProjects,
-  selectTaskById,
-} from '../../tasks/store/task.selectors';
-import { selectUnarchivedProjects } from '../../project/store/project.selectors';
+import { DEFAULT_BOARDS, DEFAULT_PANEL_CFG } from '../boards.const';
+import { BoardsService } from '../boards.service';
+import { ViewCriteriaContextService } from '../view-criteria-context.service';
+import { addTag } from '../../tag/store/tag.actions';
+import { IMPORTANT_TAG, URGENT_TAG } from '../../tag/tag.const';
+import { Tag } from '../../tag/tag.model';
+import { LayoutService } from '../../../core-ui/layout/layout.service';
 
 describe('BoardComponent', () => {
   let fixture: ComponentFixture<BoardComponent>;
+  let dispatch: jasmine.Spy;
+  let tagIds: WritableSignal<ReadonlySet<string>>;
+  let isXs: WritableSignal<boolean>;
 
-  const setup = async (boardCfg: BoardCfg): Promise<void> => {
-    const storeMock = {
-      select: (selectorFn: unknown) => {
-        if (selectorFn === selectAllTagIds) {
-          return of([IMPORTANT_TAG.id, IN_PROGRESS_TAG.id, URGENT_TAG.id]);
-        }
-        if (selectorFn === selectAllTasksInActiveProjects) {
-          return of([]);
-        }
-        if (selectorFn === selectUnarchivedProjects) {
-          return of([]);
-        }
-        if (selectorFn === selectTaskById) {
-          return of(null);
-        }
-        return of([]);
-      },
-      dispatch: jasmine.createSpy('dispatch'),
-    };
+  // One `addTag` per tag; nothing else is dispatched.
+  const addedTags = (): Tag[] =>
+    dispatch.calls.allArgs().map(([action]) => {
+      expect(action.type).toBe(addTag.type);
+      return action.tag;
+    });
 
+  const eisenhower = DEFAULT_BOARDS.find((board) => board.id === 'EISENHOWER_MATRIX')!;
+
+  const render = async (board: BoardCfg, existing: string[]): Promise<HTMLElement> => {
+    dispatch = jasmine.createSpy('dispatch');
+    tagIds = signal(new Set(existing));
+    isXs = signal(false);
     await TestBed.configureTestingModule({
-      imports: [
-        BoardComponent,
-        TranslateModule.forRoot({
-          loader: { provide: TranslateLoader, useClass: TranslateNoOpLoader },
-        }),
-      ],
+      imports: [BoardComponent],
       providers: [
-        { provide: Store, useValue: storeMock },
-        { provide: TaskService, useValue: { currentTaskId: signal(null) } },
-        {
-          provide: MatDialog,
-          useValue: jasmine.createSpyObj<MatDialog>('MatDialog', ['open']),
-        },
+        provideTranslateService(),
+        provideNoopAnimations(),
+        { provide: Store, useValue: { dispatch } },
+        { provide: BoardsService, useValue: { editBoard: jasmine.createSpy() } },
+        { provide: ViewCriteriaContextService, useValue: { tagIdSet: tagIds } },
+        { provide: LayoutService, useValue: { isXs: () => isXs() } },
       ],
     })
-      .overrideComponent(BoardPanelComponent, {
-        set: { template: '' },
+      // The columns are covered by the board panel's specs.
+      .overrideComponent(BoardComponent, {
+        remove: { imports: [BoardPanelComponent] },
+        add: { schemas: [NO_ERRORS_SCHEMA] },
       })
       .compileComponents();
+    const translate = TestBed.inject(TranslateService);
+    translate.setTranslation('en', {
+      F: { BOARDS: { V: { MISSING_TAGS_MSG: 'Missing tags: {{tags}}' } } },
+    });
+    translate.use('en');
 
     fixture = TestBed.createComponent(BoardComponent);
-    fixture.componentRef.setInput('boardCfg', boardCfg);
+    fixture.componentRef.setInput('boardCfg', board);
     fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
   };
 
-  it('shows deadline dates for default Eisenhower Matrix panels', async () => {
-    const boardCfg = DEFAULT_BOARDS.find(
-      (board) => board.id === EISENHOWER_MATRIX_BOARD_ID,
-    )!;
-    await setup(boardCfg);
+  it('shows the columns together with a callout naming the missing tags', async () => {
+    const el = await render(eisenhower, []);
 
-    const panel = fixture.debugElement.query(By.directive(BoardPanelComponent));
-    expect(panel.componentInstance.isShowDeadlineDate()).toBe(true);
+    expect(el.querySelectorAll('board-panel').length).toBe(4);
+    expect(el.style.getPropertyValue('--cols')).toBe('2');
+    const callout = el.querySelector('.callout')!;
+    expect(callout.textContent).toContain('Missing tags: important, urgent');
+    // Above the columns.
+    expect(el.firstElementChild).toBe(callout);
   });
 
-  it('keeps scheduled-date badges for non-Eisenhower boards', async () => {
-    const boardCfg = DEFAULT_BOARDS.find(
-      (board) => board.id !== EISENHOWER_MATRIX_BOARD_ID,
-    )!;
-    await setup(boardCfg);
+  it('creates each missing tag with its fixed id, and drops the callout once they exist', async () => {
+    const el = await render(eisenhower, []);
 
-    const panel = fixture.debugElement.query(By.directive(BoardPanelComponent));
-    expect(panel.componentInstance.isShowDeadlineDate()).toBe(false);
+    el.querySelector<HTMLButtonElement>('.callout button')!.click();
+    expect(addedTags().map((tag) => [tag.id, tag.title])).toEqual([
+      [IMPORTANT_TAG.id, IMPORTANT_TAG.title],
+      [URGENT_TAG.id, URGENT_TAG.title],
+    ]);
+
+    // The store reports them (here, or synced from another device).
+    tagIds.set(new Set([IMPORTANT_TAG.id, URGENT_TAG.id]));
+    fixture.detectChanges();
+    // It collapses on its way out (a no-op animation here).
+    await fixture.whenStable();
+    expect(el.querySelector('.callout')).toBeNull();
+    expect(el.querySelectorAll('board-panel').length).toBe(4);
+  });
+
+  it('names an unknown tag by its id and creates it with the fallback title', async () => {
+    const el = await render(
+      {
+        id: 'b',
+        title: 'B',
+        cols: 1,
+        panels: [{ ...DEFAULT_PANEL_CFG, id: 'p', includedTagIds: ['gone'] }],
+      },
+      [],
+    );
+
+    expect(el.querySelector('.callout')!.textContent).toContain('Missing tags: gone');
+    el.querySelector<HTMLButtonElement>('.callout button')!.click();
+    expect(addedTags().map((tag) => [tag.id, tag.title])).toEqual([
+      ['gone', 'some-tag-gone'],
+    ]);
+  });
+
+  it('has no callout when every tag exists', async () => {
+    const el = await render(eisenhower, [IMPORTANT_TAG.id, URGENT_TAG.id]);
+
+    expect(el.querySelector('.callout')).toBeNull();
+    expect(el.querySelectorAll('board-panel').length).toBe(4);
+  });
+
+  // Cards side by side, rows when stacked.
+  it('shows rows on phones, keeping the stored columns', async () => {
+    const el = await render(eisenhower, [IMPORTANT_TAG.id, URGENT_TAG.id]);
+    expect(fixture.componentInstance.isListLayout()).toBeFalse();
+    expect(el.classList).not.toContain('isListLayout');
+
+    isXs.set(true);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.isListLayout()).toBeTrue();
+    expect(fixture.componentInstance.isSectioned()).toBeTrue();
+    expect(el.classList).toContain('isListLayout');
+    // Still the board's columns: not the list width of a one-column view.
+    expect(el.classList).not.toContain('isSingleColumn');
   });
 });

@@ -1,9 +1,10 @@
 import { inject, Injectable } from '@angular/core';
-import { SearchQueryParams } from '../../pages/search-page/search-page.model';
+import { SearchQueryParams } from '../../features/search/search.model';
 import { devError } from '../../util/dev-error';
 import { TaskService } from '../../features/tasks/task.service';
+import { TaskArchiveOrchestratorService } from '../../features/tasks/task-archive-orchestrator.service';
 import { Router } from '@angular/router';
-import { Task } from '../../features/tasks/task.model';
+import { HideSubTasksMode, Task } from '../../features/tasks/task.model';
 import { INBOX_PROJECT } from '../../features/project/project.const';
 import { getDbDateStr } from '../../util/get-db-date-str';
 import { DateService } from '../../core/date/date.service';
@@ -15,7 +16,10 @@ import { LayoutService } from '../layout/layout.service';
 import { recordSearchNavDebug } from '../../util/search-nav-debug';
 import { Store } from '@ngrx/store';
 import { RootState } from '../../root-store/root-state';
-import { selectTaskEntities } from '../../features/tasks/store/task.selectors';
+import {
+  selectCurrentTaskId,
+  selectTaskEntities,
+} from '../../features/tasks/store/task.selectors';
 import { selectProjectFeatureState } from '../../features/project/store/project.selectors';
 import { TaskSharedActions } from '../../root-store/meta/task-shared.actions';
 
@@ -31,24 +35,40 @@ interface NavTarget {
 export class NavigateToTaskService {
   private _store = inject<Store<RootState>>(Store);
   private _taskService = inject(TaskService);
+  private _taskArchiveOrchestrator = inject(TaskArchiveOrchestratorService);
   private _router = inject(Router);
   private _snackService = inject(SnackService);
   private _dateService = inject(DateService);
   private _layoutService = inject(LayoutService);
   private _taskEntities = this._store.selectSignal(selectTaskEntities);
+  private _currentTaskId = this._store.selectSignal(selectCurrentTaskId);
   private _projectState = this._store.selectSignal(selectProjectFeatureState);
 
-  async navigate(taskId: string, isArchiveTask: boolean = false): Promise<void> {
+  /**
+   * @param isFromSearch the user navigated here from global search, i.e. asked
+   * "where is this?" — the only caller that earns the attention highlight on the
+   * revealed row. Threaded through as a query param on the route-change branch
+   * so the destination view can honour it too. (#5476)
+   * @returns `false` when the task could not be found or located (the error
+   * snack has already been shown) or the route change was cancelled or
+   * superseded; `true` once the jump has landed.
+   */
+  async navigate(
+    taskId: string,
+    isArchiveTask: boolean = false,
+    { isFromSearch = false }: { isFromSearch?: boolean } = {},
+  ): Promise<boolean> {
     try {
-      const task = await this._taskService.getByIdFromEverywhere(taskId);
+      const task = await this._taskArchiveOrchestrator.getByIdFromEverywhere(taskId);
       if (!task) {
         throw new Error(`Task with id ${taskId} not found`);
       }
       const contextTask = await this._getContextTask(task, isArchiveTask);
-      const { location, repairTargetProjectId } = this._resolveNavTarget(
-        contextTask,
-        isArchiveTask,
-      );
+      const homeTarget = this._resolveNavTarget(contextTask, isArchiveTask);
+      const { location, repairTargetProjectId } =
+        isFromSearch && !isArchiveTask
+          ? (this._getCurrentContextTarget(contextTask) ?? homeTarget)
+          : homeTarget;
       if (!location) {
         // Never fall through with an empty location: `''.startsWith` would make
         // the same-context check below always true and swallow the navigation.
@@ -70,15 +90,26 @@ export class NavigateToTaskService {
         projectId: task.projectId || null,
         firstTagId: task.tagIds?.[0] || null,
       });
+      // After the `start` record so a captured trace reads in causal order, and
+      // still well before the navigation below.
+      this._expandCollapsedParent(task, isArchiveTask);
 
-      if (this._router.url.startsWith(location)) {
+      // Search opens over the current view, so it often starts in the task's own
+      // context. It still takes the route-change path below: only there does
+      // WorkViewComponent open the backlog, section or done panel that hides the
+      // row. The exception is a URL that already carries this `focusItem`: the
+      // router would ignore the same URL, so focus the row in place instead.
+      if (
+        this._router.url.startsWith(location) &&
+        (!isFromSearch || this._isFocusItemInUrl(taskId))
+      ) {
         recordSearchNavDebug('navigateToTask:sameContext', {
           taskId,
           currentUrl: this._router.url,
           location,
         });
-        this._focusTaskElement(taskId);
-        return;
+        this._focusTaskElement(taskId, isFromSearch);
+        return true;
       }
 
       // Route-change path: focus is handed off to the destination view via the
@@ -87,6 +118,9 @@ export class NavigateToTaskService {
       // branch above; every location we route to here is one the task renders in
       // — either it already lists the task, or the repair above just added it.
       const queryParams: SearchQueryParams = { focusItem: taskId };
+      if (isFromSearch) {
+        queryParams.isFromSearch = true;
+      }
       if (isArchiveTask) {
         queryParams.dateStr = await this._getArchivedDate(task);
       } else {
@@ -97,7 +131,9 @@ export class NavigateToTaskService {
         location,
         queryParams,
       });
-      await this._router.navigate([location], { queryParams });
+      // `false` when the route change was cancelled (e.g. FocusOverlayOpenGuard)
+      // or superseded. Awaited so a rejection still reaches the catch below.
+      return await this._router.navigate([location], { queryParams });
     } catch (err) {
       recordSearchNavDebug('navigateToTask:error', {
         taskId,
@@ -106,6 +142,7 @@ export class NavigateToTaskService {
       });
       Log.err(err);
       this._showNavErrorSnack();
+      return false;
     }
   }
 
@@ -114,7 +151,7 @@ export class NavigateToTaskService {
     if (!task.parentId) {
       return task;
     }
-    const parentTask = await this._taskService.getByIdFromEverywhere(
+    const parentTask = await this._taskArchiveOrchestrator.getByIdFromEverywhere(
       task.parentId,
       isArchiveTask,
     );
@@ -179,6 +216,27 @@ export class NavigateToTaskService {
   }
 
   /**
+   * Search opens over the current view. When that view lists the task too, the
+   * jump stays there instead of moving to the task's home context: a search
+   * narrowed to a tag lands in the tag, not in the task's project or Today.
+   * `null` when the current view is not a project or tag list showing it.
+   */
+  private _getCurrentContextTarget(task: Task): NavTarget | null {
+    const match = /^\/(project|tag)\/([^/?#]+)\/tasks(?:[/?#]|$)/.exec(this._router.url);
+    if (!match) {
+      return null;
+    }
+    const [, type, id] = match;
+    const location = `/${type}/${id}/tasks`;
+    const isShownHere =
+      type === 'project'
+        ? task.projectId === id && !this._getProjectMembershipRepairTarget(task.id)
+        : // Today lists by due date, which the resolver already prefers.
+          id !== TODAY_TAG.id && !!task.tagIds?.includes(id);
+    return isShownHere ? { location, repairTargetProjectId: null } : null;
+  }
+
+  /**
    * Returns the project the task must be (re-)listed in, or `null` when its
    * project relationship is intact. Reads live store state synchronously so the
    * resolver and the repair below act on the very same snapshot — there is no
@@ -203,6 +261,52 @@ export class NavigateToTaskService {
       (owningProject.taskIds ?? []).includes(taskId) ||
       (owningProject.backlogTaskIds ?? []).includes(taskId);
     return isListed ? null : owningProject.id;
+  }
+
+  /**
+   * A collapsed parent renders NO row for its subtasks — `filterDoneTasks`
+   * returns `[]` for `isHideAll` — so the reveal step would poll for an element
+   * that can never appear and give up silently after ~5s. Since
+   * `_hideSubTasksMode` is persisted (#8781), that made the search result
+   * permanently unreachable, which is what the reporter's trace shows. (#8780)
+   *
+   * Expand only when the target really is hidden, so navigating never emits a
+   * synced `updateTaskUi` op it doesn't need to.
+   */
+  private _expandCollapsedParent(task: Task, isArchiveTask: boolean): void {
+    // Navigating into the archive must never write live task UI state.
+    if (isArchiveTask || !task.parentId) {
+      return;
+    }
+    const parent = this._taskEntities()[task.parentId];
+    if (parent?.id !== task.parentId) {
+      return;
+    }
+    // Mirrors `filterDoneTasks` together with the bindings that feed it
+    // (`task.component.html`: isHideDone = mode === HideDone, isHideAll = !!mode,
+    // and isHideDone wins): HideDone drops only done subtasks, any OTHER truthy
+    // mode keeps just the currently TRACKED one. That exemption is why the
+    // tracked-task pill — which navigates to exactly that task — must not expand
+    // the parent on every device to reveal a row already on screen.
+    //
+    // Reading `!!mode` rather than `=== HideAll` matters for legacy or
+    // out-of-enum values: the template hides those rows, but a strict enum check
+    // would decide nothing was wrong and the reveal would fail exactly as it did
+    // before this fix.
+    const mode = parent._hideSubTasksMode;
+    const isHiddenByParent =
+      mode === HideSubTasksMode.HideDone
+        ? task.isDone
+        : !!mode && this._currentTaskId() !== task.id;
+    if (!isHiddenByParent) {
+      return;
+    }
+    recordSearchNavDebug('navigateToTask:expandParent', {
+      taskId: task.id,
+      parentId: parent.id,
+      hideSubTasksMode: parent._hideSubTasksMode ?? null,
+    });
+    this._taskService.showSubTasks(parent.id);
   }
 
   private _repairProjectMembership(taskId: string, targetProjectId: string): void {
@@ -250,13 +354,54 @@ export class NavigateToTaskService {
     return task.dueDay === this._dateService.todayStr();
   }
 
-  private _focusTaskElement(taskId: string): void {
+  private _focusTaskElement(taskId: string, isFromSearch: boolean = false): void {
+    // KNOWN GAP: this branch gets the collapsed-parent reveal above and nothing
+    // else. The other containers that can drop a row from the DOM — customizer
+    // group, section, and the done/overdue/later panels — are opened by
+    // WorkViewComponent off the `focusItem` query param, which only the
+    // route-change branch sets.
+    //
+    // (The backlog works on the route-change branch: `isInBacklog` opens the split
+    // and LayoutService's loop, which is not bound to `#splitTopEl`, scrolls to and
+    // focuses the row — pinned by `global-search-backlog.spec.ts`. This branch
+    // never opens the split, so a task in a CLOSED backlog has no row and ends in
+    // the snack below.)
+    //
+    // This is NOT the reported bug: global search skips the same-context check
+    // above (unless its `focusItem` is already in the URL) and always routes. The
+    // cost lands on the
+    // in-app callers (tracked-task pill, notification actions, issue creation,
+    // calendar events), and it fails loudly through the snack below.
+    //
+    // Worst case there: a subtask whose parent is collapsed AND which sits inside
+    // a collapsed section. The parent reveal above has already written its synced
+    // op by then, so the user gets a cross-device write for a navigation that then
+    // visibly fails. Accepted rather than reordered, because running the parent
+    // reveal before the branch split is what makes it work on both paths.
+    //
+    // Re-routing here with `focusItem` is not the fix: the router default is
+    // `onSameUrlNavigation: 'ignore'` (see `provideRouter` in main.ts), so a second
+    // navigation to the same task would emit nothing at all. Closing this means one
+    // reveal path for both branches — consolidating the three retry loops that
+    // already compete here, rather than adding a fourth participant. (#8780)
+    //
     // Never swallow silently: if the task never becomes focusable in the current
     // context, surface the error instead of leaving the user on the wrong view.
-    this._layoutService.focusTaskInViewWhenReady(taskId, undefined, () => {
-      recordSearchNavDebug('navigateToTask:focusFailed', { taskId });
-      this._showNavErrorSnack();
-    });
+    this._layoutService.focusTaskInViewWhenReady(
+      taskId,
+      isFromSearch ? (el) => this._layoutService.highlightTaskBriefly(el) : undefined,
+      () => {
+        recordSearchNavDebug('navigateToTask:focusFailed', { taskId });
+        this._showNavErrorSnack();
+      },
+    );
+  }
+
+  private _isFocusItemInUrl(taskId: string): boolean {
+    const query = this._router.url.split('?')[1];
+    return (
+      !!query && new URLSearchParams(query.split('#')[0]).get('focusItem') === taskId
+    );
   }
 
   private _isInBacklog(task: Task): boolean {
@@ -272,7 +417,7 @@ export class NavigateToTaskService {
     if (dateStr) return dateStr;
 
     if (task.parentId) {
-      const tasks = await this._taskService.getArchivedTasks();
+      const tasks = await this._taskArchiveOrchestrator.getArchivedTasks();
       const parentTask = tasks.find((innerTask) => innerTask.id === task.parentId);
       if (parentTask && parentTask.timeSpentOnDay) {
         dateStr = Object.keys(parentTask.timeSpentOnDay)[0];

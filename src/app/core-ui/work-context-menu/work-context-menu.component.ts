@@ -2,9 +2,11 @@ import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
+  OnChanges,
   OnInit,
   inject,
   Input,
+  viewChild,
 } from '@angular/core';
 import { WorkContextType } from '../../features/work-context/work-context.model';
 import { T } from 'src/app/t.const';
@@ -32,7 +34,8 @@ import {
 } from '../../features/project/dialog-complete-resolve-tasks/dialog-complete-resolve-tasks.component';
 import { SectionService } from '../../features/section/section.service';
 import { DialogPromptComponent } from '../../ui/dialog-prompt/dialog-prompt.component';
-import { MatMenuItem } from '@angular/material/menu';
+import { MatMenu, MatMenuContent, MatMenuItem } from '@angular/material/menu';
+import { MatDivider } from '@angular/material/divider';
 import { TranslatePipe } from '@ngx-translate/core';
 import { MatIcon } from '@angular/material/icon';
 import { INBOX_PROJECT } from '../../features/project/project.const';
@@ -45,19 +48,34 @@ import { TaskWithSubTasks } from '../../features/tasks/task.model';
 import { firstValueFrom, Observable, of } from 'rxjs';
 import { AsyncPipe } from '@angular/common';
 import { DateService } from '../../core/date/date.service';
-import { openWorkContextSettingsDialog } from '../../features/work-context/dialog-work-context-settings/open-work-context-settings-dialog';
+import { openWorkContextSettingsWithErrorHandling } from '../../features/work-context/dialog-work-context-settings/open-work-context-settings-dialog';
 import { Log } from '../../core/log';
 import { PlainspaceShareService } from '../../features/issue/providers/plainspace/plainspace-share.service';
 import { selectIsProjectSharedOnPlainspace } from '../../features/issue/store/issue-provider.selectors';
+import { DIALOG_AUTO_FOCUS_TYPING } from '../../util/dialog-auto-focus';
+import { WorkContextAppearanceService } from '../../features/work-context/work-context-appearance/work-context-appearance.service';
 
 @Component({
   selector: 'work-context-menu',
   templateUrl: './work-context-menu.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, RouterModule, MatMenuItem, TranslatePipe, MatIcon, AsyncPipe],
+  imports: [
+    RouterLink,
+    RouterModule,
+    MatMenu,
+    MatMenuContent,
+    MatMenuItem,
+    MatDivider,
+    TranslatePipe,
+    MatIcon,
+    AsyncPipe,
+  ],
+  // Renders only a <mat-menu>, which draws into the overlay: the host must not
+  // take part in layout (e.g. take a flex gap).
+  styles: [':host { display: contents; }'],
   standalone: true,
 })
-export class WorkContextMenuComponent implements OnInit {
+export class WorkContextMenuComponent implements OnInit, OnChanges {
   private _matDialog = inject(MatDialog);
   private _tagService = inject(TagService);
   private _projectService = inject(ProjectService);
@@ -71,6 +89,10 @@ export class WorkContextMenuComponent implements OnInit {
   private _store = inject(Store);
   private _dateService = inject(DateService);
   private _plainspaceShareService = inject(PlainspaceShareService);
+  private _appearanceService = inject(WorkContextAppearanceService);
+
+  /** For a trigger: `[matMenuTriggerFor]="workContextMenu.menu()"`. */
+  readonly menu = viewChild.required(MatMenu);
 
   // TODO: Skipped for migration because:
   //  This input is used in a control flow expression (e.g. `@if` or `*ngIf`)
@@ -82,6 +104,7 @@ export class WorkContextMenuComponent implements OnInit {
   isArchived$: Observable<boolean> = of(false);
   isDone$: Observable<boolean> = of(false);
   isSharedOnPlainspace$: Observable<boolean> = of(false);
+  inviteUrl$: Observable<string | null> = of(null);
   base: string = 'project';
   shareSupport: ShareSupport = 'none';
 
@@ -92,7 +115,11 @@ export class WorkContextMenuComponent implements OnInit {
     this.base = this.isForProject ? 'project' : 'tag';
   }
 
-  async ngOnInit(): Promise<void> {
+  // The menu's items are created each time it opens, but this component lives
+  // as long as its trigger (e.g. the title bar across context switches), so its
+  // state has to follow the inputs. The streams are cold: nothing subscribes
+  // until the menu opens.
+  ngOnChanges(): void {
     if (this.isForProject) {
       this.isArchived$ = this._projectService
         .getByIdLive$(this.contextId)
@@ -103,7 +130,16 @@ export class WorkContextMenuComponent implements OnInit {
       this.isSharedOnPlainspace$ = this._store.select(
         selectIsProjectSharedOnPlainspace(this.contextId),
       );
+      this.inviteUrl$ = this._plainspaceShareService.inviteUrl$(this.contextId);
+    } else {
+      this.isArchived$ = of(false);
+      this.isDone$ = of(false);
+      this.isSharedOnPlainspace$ = of(false);
+      this.inviteUrl$ = of(null);
     }
+  }
+
+  async ngOnInit(): Promise<void> {
     const support = await this._shareService.getShareSupport();
     this._setShareSupport(support);
   }
@@ -156,6 +192,59 @@ export class WorkContextMenuComponent implements OnInit {
       }
       this._projectService.remove(project);
     }
+  }
+
+  async rename(): Promise<void> {
+    if (this.isForProject) {
+      const project = await firstValueFrom(
+        this._projectService.getByIdOnce$(this.contextId),
+      );
+      if (!project) {
+        return;
+      }
+      const result = await firstValueFrom(
+        this._matDialog
+          .open(DialogPromptComponent, {
+            autoFocus: DIALOG_AUTO_FOCUS_TYPING,
+            restoreFocus: true,
+            data: {
+              txtValue: project.title,
+              placeholder: T.F.PROJECT.D_RENAME.PLACEHOLDER,
+            },
+          })
+          .afterClosed(),
+      );
+
+      const trimmed = (result as string | undefined)?.trim();
+      if (!trimmed || trimmed === project.title) {
+        return;
+      }
+      this._projectService.update(this.contextId, { title: trimmed });
+      return;
+    }
+
+    const tag = await firstValueFrom(this._tagService.getTagById$(this.contextId));
+    if (!tag) {
+      return;
+    }
+    const result = await firstValueFrom(
+      this._matDialog
+        .open(DialogPromptComponent, {
+          autoFocus: DIALOG_AUTO_FOCUS_TYPING,
+          restoreFocus: true,
+          data: {
+            txtValue: tag.title,
+            placeholder: T.F.TAG.D_RENAME.PLACEHOLDER,
+          },
+        })
+        .afterClosed(),
+    );
+
+    const trimmed = (result as string | undefined)?.trim();
+    if (!trimmed || trimmed === tag.title) {
+      return;
+    }
+    this._tagService.updateTag(this.contextId, { title: trimmed });
   }
 
   async completeProject(): Promise<void> {
@@ -315,6 +404,12 @@ export class WorkContextMenuComponent implements OnInit {
     );
   }
 
+  copyPlainspaceInviteUrl(url: string): void {
+    // Synchronous from the click (the URL was resolved when the menu opened);
+    // surfaces its own copied/failed snack.
+    void this._plainspaceShareService.copyInviteUrl(url);
+  }
+
   async duplicateProject(): Promise<void> {
     try {
       await this._projectService.duplicateProject(this.contextId);
@@ -331,6 +426,7 @@ export class WorkContextMenuComponent implements OnInit {
   addSection(): void {
     this._matDialog
       .open(DialogPromptComponent, {
+        autoFocus: DIALOG_AUTO_FOCUS_TYPING,
         // Omit `message` to match the Add Tag pattern — the dialog
         // collapses its outer padding when there's no message text
         // (`dialog-prompt.scss: mat-dialog-content.isNoMsg`).
@@ -341,9 +437,10 @@ export class WorkContextMenuComponent implements OnInit {
           placeholder: T.WW.ADD_SECTION_TITLE,
         },
       })
-      // NOTE: do NOT pipe takeUntilDestroyed here. This component lives inside
-      // a <mat-menu>; the menu (and component) is destroyed the moment the
-      // dialog opens, which would unsubscribe before afterClosed() emits.
+      // NOTE: do NOT pipe takeUntilDestroyed here. The item that opened the
+      // dialog is gone once the menu closes, and this component can go too
+      // while the dialog is open (e.g. its side-menu row is removed), which
+      // would unsubscribe before afterClosed() emits.
       // MatDialog cleans up its own subscription when the dialog closes.
       .afterClosed()
       .subscribe((title: string) => {
@@ -450,28 +547,22 @@ export class WorkContextMenuComponent implements OnInit {
     this._snackService.open(T.GLOBAL_SNACK.UNPLANNED_TODAY_TASKS);
   }
 
-  async openSettings(): Promise<void> {
-    try {
-      const entity = this.isForProject
-        ? await firstValueFrom(this._projectService.getByIdOnce$(this.contextId))
-        : await firstValueFrom(
-            this._tagService.getTagById$(this.contextId).pipe(first()),
-          );
-      if (!entity) {
-        throw new Error(`Unable to find work context ${this.contextId}`);
-      }
+  async openAppearance(): Promise<void> {
+    await this._appearanceService.open({
+      contextId: this.contextId,
+      isProject: this.isForProject,
+    });
+  }
 
-      await openWorkContextSettingsDialog(this._matDialog, {
-        isProject: this.isForProject,
-        entity,
-      });
-    } catch (err) {
-      this._snackService.open({
-        msg: T.GLOBAL_SNACK.OPEN_SETTINGS_ERROR,
-        type: 'ERROR',
-      });
-      Log.err(err);
-    }
+  async openSettings(): Promise<void> {
+    await openWorkContextSettingsWithErrorHandling(this._matDialog, this._snackService, {
+      contextId: this.contextId,
+      isProject: this.isForProject,
+      loadEntity: () =>
+        this.isForProject
+          ? firstValueFrom(this._projectService.getByIdOnce$(this.contextId))
+          : firstValueFrom(this._tagService.getTagById$(this.contextId).pipe(first())),
+    });
   }
 
   private _setShareSupport(support: ShareSupport): void {

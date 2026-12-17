@@ -18,7 +18,7 @@ import {
 import { GlobalConfigService } from '../config/global-config.service';
 import { msToString } from '../../ui/duration/ms-to-string.pipe';
 import { IdleService } from '../idle/idle.service';
-import { IS_ELECTRON } from '../../app.constants';
+import { IS_ELECTRON, IS_ELECTRON_TOKEN } from '../../app.constants';
 import { BannerService } from '../../core/banner/banner.service';
 import { BannerId } from '../../core/banner/banner.model';
 import { GlobalConfigState, TakeABreakConfig } from '../config/global-config.model';
@@ -35,9 +35,7 @@ import { SnackService } from '../../core/snack/snack.service';
 const BREAK_TRIGGER_DURATION = 10 * 60 * 1000;
 const PING_UPDATE_BANNER_INTERVAL = 60 * 1000;
 const DESKTOP_NOTIFICATION_THROTTLE = 60 * 1000;
-const LOCK_SCREEN_THROTTLE = 5 * 60 * 1000;
 const LOCK_SCREEN_DELAY = 30 * 1000;
-const FULLSCREEN_BLOCKER_THROTTLE = 5 * 60 * 1000;
 const FULLSCREEN_BLOCKER_DELAY = 30 * 1000;
 
 // required because typescript freaks out
@@ -60,6 +58,7 @@ export class TakeABreakService {
   private _bannerService = inject(BannerService);
   private _uiHelperService = inject(UiHelperService);
   private _snackService = inject(SnackService);
+  private _isElectron = inject(IS_ELECTRON_TOKEN);
 
   otherNoBreakTIme$ = new Subject<number>();
 
@@ -77,8 +76,8 @@ export class TakeABreakService {
   //
   // Cost: _timeWithNoCurrentTask$ grows monotonically while nothing is tracked,
   // so a plain filter re-fired on every 1s tick for as long as the app stayed
-  // open — and timeWorkingWithoutABreak$ is bound via `| async` in the work
-  // view, so each one cost a change-detection pass.
+  // open — and timeWorkingWithoutABreak$ is rendered in the work view, so each
+  // one cost a change-detection pass.
   //
   // Semantics: the reset now fires once per untracked stretch instead of pinning
   // the counter to 0 for its whole duration, so time added LATER in the same
@@ -93,45 +92,45 @@ export class TakeABreakService {
       filter(Boolean),
     );
 
+  // Desktop only: the interval free-runs there (hidden window included), so a
+  // tick longer than BREAK_TRIGGER_DURATION means the renderer was suspended,
+  // i.e. the system slept. That tick can arrive before Electron's idle IPC
+  // deselects the task, so counting it as work fired the reminder at wake.
+  // Treat it like the untracked-stretch reset instead, matching the order where
+  // idle wins. Not on mobile: wake-up ticks there cover time the foreground
+  // service tracked in the background, which is real work.
+  private _isSleepGapTick = (tick: Tick): boolean =>
+    this._isElectron && tick.duration > BREAK_TRIGGER_DURATION;
+
+  private _triggerSleepGapReset$: Observable<unknown> =
+    this._timeTrackingService.tick$.pipe(filter(this._isSleepGapTick));
+
   private _tick$: Observable<number> = merge(
     this._timeTrackingService.tick$.pipe(
+      filter((tick) => !this._isSleepGapTick(tick)),
       map((tick) => tick.duration),
       filter(() => !!this._taskService.currentTaskId()),
     ),
-    this._actions$.pipe(ofType(idleDialogResult)).pipe(
-      switchMap(({ trackItems, isResetBreakTimer }) => {
-        // a requested reset is a reset event, not a measurement — it goes
-        // through _triggerReset$ so it also tears the reminder down
-        if (isResetBreakTimer) {
-          return EMPTY;
-        }
-        // without a reset, time tracked to tasks still counts as work; break
-        // items don't (but they don't reset the timer either).
-        // NOTE: only SPLIT mode sends numbers here — BREAK/TASK send the
-        // 'IDLE_TIME' placeholder, so this contributes 0 for them. See #9352.
-        const noBreakTime = trackItems
-          .filter((t) => t.type === 'TASK')
-          .reduce((acc, t) => acc + (typeof t.time === 'number' ? t.time : 0), 0);
-        return noBreakTime > 0 ? of(noBreakTime) : EMPTY;
-      }),
-    ),
+    // NOTE: idle-dialog results deliberately don't feed the counter (see #9352);
+    // the dialog's reset checkbox goes through _triggerIdleDialogReset$ instead
     this.otherNoBreakTIme$,
   ).pipe(
     // Additions only. The seedless scan below treats any value <= 0 as a reset,
     // so an out-of-band non-positive value used to zero the counter WITHOUT
     // tearing the reminder down, leaving the banner claiming hours of work over
-    // a counter reading 0. That is not hypothetical: Android passes
-    // `cap = Math.max(0, timer.duration - timer.elapsed)` to
+    // a counter reading 0. That is not hypothetical: Android passes the
+    // session's remaining time (`getTimerRemainingMs`) as the cap to
     // `triggerWakeUpTick`, which is exactly 0 whenever a focus session sits at
-    // or over its duration (android-focus-mode.effects.ts), and
-    // `consumeCurrentTick()` is unclamped, so a backwards clock step goes
-    // negative. Resetting is `_triggerReset$`'s job alone.
+    // or over its duration (android-focus-mode.effects.ts,
+    // android-foreground-tracking.effects.ts). Resetting is `_triggerReset$`'s
+    // job alone.
     filter((duration) => duration > 0),
   );
 
   // the dialog checkbox is the single source of truth for resetting; it
   // auto-defaults to checked when a break is tracked, so an unchecked value
-  // means the user explicitly opted out of the reset
+  // means the user explicitly opted out of the reset ("Taking a break" mode
+  // has no checkbox and always resets)
   private _triggerIdleDialogReset$: Observable<unknown> = this._actions$.pipe(
     ofType(idleDialogResult),
     filter(({ isResetBreakTimer }) => isResetBreakTimer),
@@ -154,8 +153,10 @@ export class TakeABreakService {
   // the action it waited for lost its last dispatcher in v11.1.0, so for every
   // Electron user (idle tracking defaults to on) the automatic reset was dead
   // and only the idle dialog's checkbox could clear the timer. See #9305.
-  private _triggerProgrammaticReset$: Observable<unknown> =
-    this._triggerSimpleBreakReset$;
+  private _triggerProgrammaticReset$: Observable<unknown> = merge(
+    this._triggerSimpleBreakReset$,
+    this._triggerSleepGapReset$,
+  );
 
   private _triggerManualReset$: Subject<number> = new Subject<number>();
 
@@ -189,33 +190,24 @@ export class TakeABreakService {
   );
 
   private _triggerLockScreenCounter$: Subject<boolean> = new Subject();
-  private _triggerLockScreenThrottledAndDelayed$: Observable<unknown | never> =
-    IS_ELECTRON
-      ? this._triggerLockScreenCounter$.pipe(
-          distinctUntilChanged(),
-          switchMap((v) =>
-            !!v
-              ? of(v).pipe(throttleTime(LOCK_SCREEN_THROTTLE), delay(LOCK_SCREEN_DELAY))
-              : EMPTY,
-          ),
-        )
-      : EMPTY;
+  // NOTE: no throttle here or on the fullscreen blocker below — the real
+  // spacing between triggers is distinctUntilChanged() (the subject only
+  // re-fires after a reset sets it back to false) plus the break-reminder
+  // cadence feeding it.
+  private _triggerLockScreenDelayed$: Observable<unknown | never> = IS_ELECTRON
+    ? this._triggerLockScreenCounter$.pipe(
+        distinctUntilChanged(),
+        switchMap((v) => (!!v ? of(v).pipe(delay(LOCK_SCREEN_DELAY)) : EMPTY)),
+      )
+    : EMPTY;
 
   private _triggerFullscreenBlocker$: Subject<boolean> = new Subject();
-  private _triggerFullscreenBlockerThrottledAndDelayed$: Observable<unknown | never> =
-    IS_ELECTRON
-      ? this._triggerFullscreenBlocker$.pipe(
-          distinctUntilChanged(),
-          switchMap((v) =>
-            !!v
-              ? of(v).pipe(
-                  throttleTime(FULLSCREEN_BLOCKER_THROTTLE),
-                  delay(FULLSCREEN_BLOCKER_DELAY),
-                )
-              : EMPTY,
-          ),
-        )
-      : EMPTY;
+  private _triggerFullscreenBlockerDelayed$: Observable<unknown | never> = IS_ELECTRON
+    ? this._triggerFullscreenBlocker$.pipe(
+        distinctUntilChanged(),
+        switchMap((v) => (!!v ? of(v).pipe(delay(FULLSCREEN_BLOCKER_DELAY)) : EMPTY)),
+      )
+    : EMPTY;
 
   private _triggerBanner$: Observable<[number, GlobalConfigState, boolean, boolean]> =
     this.timeWorkingWithoutABreak$.pipe(
@@ -260,11 +252,11 @@ export class TakeABreakService {
     });
 
     if (IS_ELECTRON) {
-      this._triggerLockScreenThrottledAndDelayed$.subscribe(() => {
+      this._triggerLockScreenDelayed$.subscribe(() => {
         window.ea.lockScreen();
       });
 
-      this._triggerFullscreenBlockerThrottledAndDelayed$
+      this._triggerFullscreenBlockerDelayed$
         .pipe(
           withLatestFrom(this._configService.takeABreak$, this.timeWorkingWithoutABreak$),
         )

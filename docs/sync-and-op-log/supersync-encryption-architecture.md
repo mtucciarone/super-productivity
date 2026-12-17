@@ -312,7 +312,14 @@ instead of copying the private-config shape into new code.
 >
 > Known limitation: a peer running an app version that predates the GHSA-9544
 > _upload_ guard can still push plaintext ops; a keyed client then fails closed
-> here with the tamper message. Recovery is to update the old peer.
+> here with the tamper message. Keep older peers offline and update them before
+> they sync again. If an updated client has a verified complete copy, export a
+> backup and use its explicit **Force Overwrite** action to replace the mixed
+> history with an encrypted clean-slate full state. Never run that action from a
+> fresh or incomplete client. If no verified complete client remains, preserve
+> the database and clients for incident recovery; do not skip the row or advance
+> a cursor past it. See
+> [`backup-and-recovery.md`](../../packages/super-sync-server/docs/backup-and-recovery.md#recovering-a-mixed-encryptedplaintext-history).
 >
 > Full protection — binding the metadata (and the encryption flag) as GCM AAD
 > behind an envelope-version migration, with a monotonic "encryption floor" to
@@ -368,6 +375,42 @@ Attempt decryption with wrong key
 Operation NOT applied to state
 Sync error shown in UI
 ```
+
+**Pages that did decrypt (#9256).** When earlier pages of the same top-level
+sync download decrypted and a later page fails, the earlier pages are kept: they
+are applied, the cursor stops before the failing page, and the decrypt error is
+still raised in the same sync cycle — unless the cycle ended in a state that
+supersedes it: the user declined the prefix, an incompatible op blocked it, or
+a conflict resolution (USE_LOCAL) replaced the server and moved the cursor past
+the prefix (see `isKeptPrefixDecryptErrorSuperseded` in
+`download-outcome.util.ts`). Downloads that replace state wholesale or
+resolve a conflict the server detected against its full head (forced seq-0, raw
+rebuild, re-delivery retry, rejected-ops downloads) never opt in and discard the
+whole run instead — see `isDecryptedPrefixKeepable` in
+`operation-log-download.service.ts`. Because a failed decrypt cannot tell a
+wrong password from a corrupt or foreign-key op, the Decryption Failed dialog
+offers no server overwrite; replacing the server stays a deliberate Settings
+action (Force Overwrite / Change Password).
+
+Those actions run a clean slate that deletes the server's ops, and a device
+holding a kept prefix counts as synced, so the empty-device refusal no longer
+protects the undecryptable tail. While the last SuperSync download stopped at
+ops this device could not decrypt
+(`OperationLogDownloadService.getUndecryptableRemoteOps`, in memory, retired
+when a download reaches the head, the active provider changes, or a clean
+slate is accepted; not on a mere sync-epoch bump, #10864), Force Overwrite,
+Change Password, "Use Local Data" and USE_LOCAL in the import- and
+data-conflict dialogs first ask for
+an explicit confirmation naming those ops
+(`SyncLocalStateService.confirmOverwriteOfUndecryptableRemoteOps`).
+
+The decrypt-failure log entry records, per failing op, the envelope's
+`clientId`, `payloadLength`, a `saltFingerprint` (first 8 hex chars of
+SHA-256 of the 16-byte salt) and `saltDecryptedInRun`. One device session
+encrypts with one salt per password, so a failing op whose salt decrypted
+elsewhere in the run had the same derived key and points at damaged data. An
+unseen salt only says another session wrote it: under a different password, or
+under the same one and damaged since.
 
 ## Snapshot Encryption
 

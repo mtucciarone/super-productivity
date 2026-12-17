@@ -385,12 +385,14 @@ describe('markedOptionsFactory', () => {
         const linkRenderer = options.renderer!.link.bind({ parser: mockParser });
         [
           'mailto:a@b.com',
+          'mid:message-id',
           'file:///tmp/x',
           'https://example.com',
           // #8429: app deep-links must stay clickable
           'obsidian://open?vault=Notes',
           'vscode://file/home/user/x.ts',
           'siyuan://blocks/20240101000000-abcdefg',
+          'x-devonthink-item://23082026-1234-5678-9ABC-DEF012345678',
           'webexteams://im?space=ff135070-68f8-11f1-9229-c7e6cca7a7cd&message=f4f13440-6b50-11f1-8868-03e71232fa87',
         ].forEach((href) => {
           const result = linkRenderer({
@@ -399,6 +401,51 @@ describe('markedOptionsFactory', () => {
             tokens: [{ type: 'text', raw: 'L', text: 'L' }],
           } as any);
           expect(result).toContain(`href="${escapeHtmlAttr(href)}"`);
+        });
+      });
+
+      it('renders a schemeless bare-domain link as an http:// anchor', () => {
+        const linkRenderer = options.renderer!.link.bind({ parser: mockParser });
+        [
+          ['www.example.com', 'http://www.example.com'],
+          ['example.com/path?q=1', 'http://example.com/path?q=1'],
+          // Protocol-relative — same handling as in task titles (renderLinks).
+          ['//example.com', 'https://example.com'],
+        ].forEach(([href, expected]) => {
+          const result = linkRenderer({
+            href,
+            title: '',
+            tokens: [{ type: 'text', raw: 'L', text: 'L' }],
+          } as any);
+          expect(result).toContain(`href="${expected}"`);
+        });
+      });
+
+      it('leaves everything but a bare web host to the scheme gate (still blocked)', () => {
+        const linkRenderer = options.renderer!.link.bind({ parser: mockParser });
+        [
+          '#section',
+          './notes.md',
+          '/abs/path',
+          // Registrable TLDs: a note's relative file reference must not become a
+          // one-click visit to a stranger's domain.
+          'readme.md',
+          'report.zip',
+          'example.com',
+          // Scheme-shaped hrefs must reach the gate unrewritten, so a future
+          // dot-containing allowlisted scheme cannot be hijacked by the prefix.
+          'com.evil.app://x',
+          'ms.msdt:1234',
+          // `host:port@other` is userinfo, not a port — never a bare host.
+          'trusted-bank.com:8080@evil.com/login',
+        ].forEach((href) => {
+          const result = linkRenderer({
+            href,
+            title: '',
+            tokens: [{ type: 'text', raw: 'Click here', text: 'Click here' }],
+          } as any);
+          expect(result).withContext(href).not.toContain('<a ');
+          expect(result).withContext(href).toContain('Click here');
         });
       });
 
@@ -731,10 +778,95 @@ describe('preprocessMarkdown', () => {
     expect(result).toBe('![alt](http://example.com/image.png "A title")');
   });
 
+  it('should leave sizing syntax inside a fenced code block alone', () => {
+    const input = '```md\n![alt](url.png =200x100)\n```';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe(input);
+  });
+
+  it('should leave sizing syntax inside a tilde fence alone', () => {
+    const input = '~~~\n![alt](url.png =200x100)\n~~~';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe(input);
+  });
+
+  it('should resume rewriting after the fence closes', () => {
+    const input = '![a](a.png =1x2)\n```\n![b](b.png =3x4)\n```\n![c](c.png =5x6)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe(
+      '![a](a.png "1|2")\n```\n![b](b.png =3x4)\n```\n![c](c.png "5|6")',
+    );
+  });
+
+  it('should recognise an indented fence and a longer closing fence', () => {
+    const input = '   ````\n![alt](url.png =1x2)\n   `````\n![after](a.png =3x4)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe('   ````\n![alt](url.png =1x2)\n   `````\n![after](a.png "3|4")');
+  });
+
+  it('should not close a fence with a shorter run of backticks', () => {
+    const input = '````\n![alt](url.png =1x2)\n```\n![still inside](b.png =3x4)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe(input);
+  });
+
+  it('should leave an unclosed fence as code to the end of the note', () => {
+    const input = 'before ![a](a.png =1x2)\n```\n![b](b.png =3x4)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe('before ![a](a.png "1|2")\n```\n![b](b.png =3x4)');
+  });
+
+  it('should not open a fence on a line of inline code', () => {
+    // a backtick in the info string makes it a code span, not a fence
+    const input = '```npm install``` then run it\n![a](a.png =10x20)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe('```npm install``` then run it\n![a](a.png "10|20")');
+  });
+
+  it('should still open a tilde fence whose info string has a backtick', () => {
+    const input = '~~~ `md`\n![a](a.png =1x2)\n~~~';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe(input);
+  });
+
+  it('should recognise fences in a note with CRLF or CR line endings', () => {
+    // marked normalises line endings to \n right after this hook
+    expect(preprocessMarkdown('```\r\n![a](a.png =1x2)\r\n```')).toBe(
+      '```\n![a](a.png =1x2)\n```',
+    );
+    expect(preprocessMarkdown('```\r![a](a.png =1x2)\r```')).toBe(
+      '```\n![a](a.png =1x2)\n```',
+    );
+  });
+
+  it('should not treat a newline after the opening paren as sizing syntax', () => {
+    // the live editor matches a single line, so a multi-line image stays raw
+    const input = '![alt](\nurl.png =10x20)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe(input);
+  });
+
+  it('should not treat a CR or CRLF after the opening paren as sizing syntax', () => {
+    // CodeMirror breaks the line at a lone \r too; preprocessMarkdown turns
+    // both into \n before matching, so the image is left raw, not sized
+    expect(preprocessMarkdown('![alt](\rurl.png =10x20)')).toBe(
+      '![alt](\nurl.png =10x20)',
+    );
+    expect(preprocessMarkdown('![alt](\r\nurl.png =10x20)')).toBe(
+      '![alt](\nurl.png =10x20)',
+    );
+  });
+
   it('should preserve other markdown content', () => {
     const input = '# Header\n\n![img](url.png =50x50)\n\nParagraph';
     const result = preprocessMarkdown(input);
     expect(result).toBe('# Header\n\n![img](url.png "50|50")\n\nParagraph');
+  });
+
+  it('should handle a leading space before the url, like the live editor does (#10153)', () => {
+    const input = '![alt]( url.png =10x20)';
+    const result = preprocessMarkdown(input);
+    expect(result).toBe('![alt](url.png "10|20")');
   });
 });
 

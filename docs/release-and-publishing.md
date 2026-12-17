@@ -2,7 +2,7 @@
 
 > **Status:** Maintained
 >
-> **Last verified against workflows:** 2026-07-29
+> **Last verified against workflows:** 2026-09-12
 
 The GitHub Actions workflows are the executable source of truth. Update this
 runbook in the same change whenever their triggers, channels, artifacts, or secret
@@ -24,6 +24,19 @@ workflow's manual dispatch where supported.
 
 ## Prepare a version
 
+Before a final release, find the docs notes for unreleased features
+(see [the documentation guide](documentation-guide.md#features-not-in-a-release-yet)):
+
+```bash
+grep -rni "not released yet" docs/wiki docs/public
+```
+
+Remove each note whose feature is in this release. For a feature that stays out (behind a flag, or
+reverted), bump `vX.Y.Z` in its note to the version being released; for a
+reverted feature, remove its documentation too. Commit this on `master` before
+`npm version` and push it together with the version commit, so the daily docs deploy does not present a
+feature as shipped long before the release is published.
+
 Start from a clean, current release commit and choose the appropriate semantic
 version:
 
@@ -36,10 +49,30 @@ The `version` lifecycle updates the Android version, generates
 `build/release-notes.md`, writes the versioned Google Play changelog, stages the
 changes, and creates the npm version commit and tag.
 
+### The release-notes base
+
+Notes span from the **last published GitHub release** to `HEAD`, not from the
+newest tag: a version whose draft release was abandoned, deleted, or left
+unpublished still leaves its tag behind, and basing the notes on that tag drops
+everything the unpublished versions contained. A final version bases on the last
+published non-prerelease, a pre-release on the last published release of either
+kind. The resolved base is written to `build/release-notes-base.txt` and
+committed with the notes; `.github/workflows/build.yml` reads that file rather
+than resolving again, so the release body's Full Changelog link and contributor
+list cannot span a different range than the notes above them.
+
+Resolution needs the GitHub releases API. When it is unreachable the generator
+warns and falls back to the newest matching tag, which is the case that produces
+short notes - if you see that warning, or `build/release-notes-base.txt` names a
+version that never shipped, check the notes against the release users actually
+received before pushing.
+
 Before pushing anything:
 
 1. Review the version commit and tag.
-2. Read `build/release-notes.md` for accuracy and user-data/privacy leaks.
+2. Read `build/release-notes.md` for accuracy and user-data/privacy leaks, and
+   confirm the base in the `npm version` output is the version users last
+   received.
 3. For a final release, confirm the generated Android changelog exists under
    `android/fastlane/metadata/android/en-US/changelogs/`.
 4. Run the relevant release-note tests:
@@ -74,6 +107,12 @@ git push --atomic origin HEAD "vX.Y.Z"
 Apple's detailed submission behavior, API-key requirements, and recovery cases
 are in [Apple release automation](apple-release-automation.md).
 
+Feature-branch builds for outside testers are separate from releases: applying
+the `ios-test-flight` label to a same-repo PR creates an unsigned archive; a
+protected publisher then signs and uploads it to the public TestFlight group
+(`build-ios-testflight.yml` → `publish-ios-testflight.yml`). See
+[Apple release automation](apple-release-automation.md#public-testflight-builds-label-triggered).
+
 The desktop workflow's draft/prerelease flag detection does not use exactly the
 same rule as the Apple workflows. Before publishing a pre-release, explicitly
 confirm that GitHub marks the draft as a pre-release.
@@ -83,7 +122,8 @@ confirm that GitHub marks the draft as a pre-release.
 Wait for every tag workflow to reach a terminal state. At minimum verify:
 
 - the draft release body contains the intended notes;
-- the expected Linux, macOS, signed Windows, Android, and Snap assets are present;
+- the expected Linux, macOS, signed Windows, Android, and Snap assets are present,
+  including `superProductivity-universal.dmg` and `latest-mac.yml`;
 - Windows signatures passed verification;
 - the Android final build reached the Play `internal` track;
 - Apple upload/submission has the expected final-versus-pre-release behavior; and
@@ -93,21 +133,33 @@ Wait for every tag workflow to reach a terminal state. At minimum verify:
 Do not publish around a red required workflow. Diagnose or deliberately remove the
 affected channel from the release scope first.
 
+Releases are immutable once published: GitHub rejects later asset uploads, so a
+missing asset can only ship in a new version (v19.3.1 lost its universal DMG and
+`latest-mac.yml` this way, leaving DMG users on 19.3.0).
+
 ## What publishing the GitHub release triggers
 
 For a non-prerelease release, publishing the draft starts:
 
-| Channel     | Workflow                                                    | Result                                          |
-| ----------- | ----------------------------------------------------------- | ----------------------------------------------- |
-| Google Play | `.github/workflows/auto-publish-google-play-on-release.yml` | Promote `internal` to `production`              |
-| Snap Store  | `.github/workflows/build-publish-to-snap-on-release.yml`    | Publish the release Snap to `edge` and `stable` |
-| Web app     | `.github/workflows/build-update-web-app-on-release.yml`     | Build and deploy production web assets          |
-| AUR         | `.github/workflows/build-publish-to-aur-on-release.yml`     | Update `superproductivity-bin`                  |
-| Docker Hub  | `.github/workflows/publish-to-hub-docker.yml`               | Build and publish the application image         |
+| Channel     | Workflow                                                    | Result                                                          |
+| ----------- | ----------------------------------------------------------- | --------------------------------------------------------------- |
+| Google Play | `.github/workflows/auto-publish-google-play-on-release.yml` | Promote `internal` to `production`                              |
+| Snap Store  | `.github/workflows/build-publish-to-snap-on-release.yml`    | Publish the release Snap to `edge` and `stable`                 |
+| Web app     | `.github/workflows/build-update-web-app-on-release.yml`     | Build and deploy production web assets                          |
+| Docker Hub  | `.github/workflows/publish-to-hub-docker.yml`               | Build and publish the application image                         |
+| SuperSync   | `.github/workflows/supersync-docker.yml` (`release-image`)  | Build and publish `ghcr.io/super-productivity/supersync:vX.Y.Z` |
 
 The Docker Hub workflow runs for any published GitHub release and does not contain
-the prerelease guard used by the web, Play, Snap, and AUR workflows. Account for
+the prerelease guard used by the web, Play, and Snap workflows. Account for
 that before publishing a pre-release.
+
+The SuperSync release image skips pre-releases and never moves `latest`. Its tag
+must look like `vX.Y.Z`; anything else fails the run. A release event runs the
+workflow file at the tag, so a release tagged before `release-image` existed, or a
+pre-release later promoted to a release (which fires `released`, not `published`),
+gets no image automatically. Publish it by dispatching
+`.github/workflows/supersync-docker.yml` from `master` with `release_tag: vX.Y.Z`.
+Re-dispatching rebuilds and overwrites that tag.
 
 The Microsoft Store upload remains manual: download the `WinStoreRelease` artifact
 and use the generated release notes from the workflow summary/artifact in Partner
@@ -118,10 +170,76 @@ Center.
 - A plain `master` push builds desktop artifacts, uploads a development Android
   build to the Play `internal` track, and publishes the branch Snap to `edge`.
 - A `master` push that changes SuperSync server inputs publishes
-  `ghcr.io/super-productivity/supersync:latest`; this image is not release-tagged.
+  `ghcr.io/super-productivity/supersync:latest` and `master-<sha>` once the SuperSync
+  server tests and the SuperSync E2E shards have passed for that commit in the same
+  run (about an hour; a newer image push cancels the run and starts over). The
+  released-client and WebDAV E2E jobs do not gate the image. A failed
+  or cancelled suite publishes nothing until the run's failed jobs are re-run and
+  pass. Re-run only the newest image run: an older one would move `latest` back to
+  its commit. Dispatching `.github/workflows/supersync-docker.yml` from
+  `master` without a `release_tag` builds the master image without the suites. The
+  prune keeps the 15 newest master images and excludes `v*` and `stable`, so
+  release tags stay available.
+- Publishing a non-prerelease release publishes `supersync:vX.Y.Z` and
+  `supersync:vX.Y.Z-bundle` (the server with that release's web app) and, if it is
+  the repository's Latest release, moves `supersync:stable` to it. A tag whose
+  Dockerfile has no `bundle` stage (v20.3.2 and older) gets no `-bundle` image. A
+  `release_tag` dispatch of an older tag rebuilds only that tag.
 - Pre-release and manual Apple workflows upload builds without submitting them for
-  App Review. See [the TestFlight plan](plans/2026-07-14-ios-testflight-master-builds.md)
-  for proposed additional branch behavior; it is not current behavior.
+  App Review. Public TestFlight builds come only from the PR label workflow, see
+  [Apple release automation](apple-release-automation.md#public-testflight-builds-label-triggered);
+  `master` pushes do not build for TestFlight.
+
+## Reproducible Android builds
+
+The Angular service-worker builder emits `ngsw.json` (stamped with `Date.now()`,
+plus a `hashTable` of per-file content hashes) and its worker scripts, and
+`npx cap sync` copies them into the APK at `assets/public/`. That made the
+Android build unverifiable against
+[F-Droid's reproducible-build checks](https://verification.f-droid.org/) (#4155).
+
+None of it is used on Android. `src/main.ts` gates both service-worker
+registration paths on `!IS_NATIVE_PLATFORM && !IS_ELECTRON` and actively
+_unregisters_ any existing worker on those platforms, so the files are dead
+weight. `sync:android` therefore deletes them after `cap sync`, via
+`tools/strip-service-worker-assets.js`. That retires the service worker as a
+source of difference rather than pinning one field of it, and drops the bytes
+from the APK. The Lighthouse CI job uses the same script on `dist/browser`, so
+the file list lives in one place.
+
+The hook point matters: F-Droid's recipe runs `buildFrontend:prodWeb` and
+`sync:android` directly and never invokes `dist:android:prod`, so a step added
+to the latter would not reach their build.
+
+No failure to delete is fatal. Finding no files is legitimate — the service
+worker can simply be disabled for a build — and an unlink that fails is reported
+and skipped, because breaking the Android build (and with it F-Droid's prebuild)
+over a cleanup would be the worse trade. (The script does exit non-zero if given
+no target directory at all, but `strip:sw:android` hardcodes the path, so that
+cannot fire from a build.)
+
+A warning is not a safety net, though, so the outcome is asserted where it can be
+checked: `build-android.yml` verifies on the packaged APK that no
+`assets/public/` service-worker entry survived. That covers build, `cap sync`,
+strip and package together rather than any single step. It never runs on a pull
+request — push (`master`, `release/*`, `test/git-actions`, `v*` tags) and
+`workflow_dispatch` only — so it gates the publish rather than the merge. No PR
+workflow could host it: `android-tests.yml` does assemble an APK, but it
+substitutes a stand-in smoke page for the Angular bundle, so the assertion would
+be vacuous there.
+
+Two things this deliberately does not do:
+
+- **The web PWA and iOS are untouched.** The web app genuinely uses the service
+  worker. `sync:ios` is a bare `npx cap sync ios` over the same `webDir`, so the
+  iOS bundle receives the same dead files — but iOS is not a reproducibility
+  target, so there is no benefit to buy by changing App Store bundle contents.
+  If it is ever unified, `sync:ios` needs `ios/App/App/public`.
+- **It does not prove the APK reproduces.** The Gradle/AAPT layer and toolchain
+  pinning are untouched, so confirming byte-identity needs a diffoscope run
+  against an F-Droid build. This removes the one _reported_ blocker — the
+  diffoscope report in #4155 anchors on `assets-public-ngsw.json` — not
+  necessarily the last.
 
 ## Credentials and signing
 
@@ -135,13 +253,15 @@ for secret names. The main operational groups are:
 - Apple signing and App Store Connect: see
   [Apple release automation](apple-release-automation.md),
   [Mac App Store signing](mac-app-store-code-signing-guide.md), and
-  [certificate renewal](update-mac-certificates.md).
+  [certificate renewal](update-mac-certificates.md). The iOS home-screen widget
+  requires separate app and extension provisioning profiles; see the
+  [widget signing setup](../ios/App/SupWidget/README.md#one-time-manual-setup-requires-apple-developer-portal--xcode).
 - Windows signing: `SIGNPATH_API_TOKEN` and `SIGNPATH_ORGANIZATION_ID`; the
   project, signing-policy, and artifact-configuration slugs are fixed in
   `.github/workflows/build.yml`.
 - Snap: `SNAPCRAFT_STORE_CREDENTIALS`; see
   [credential refresh](howto-refresh-snap-credentials.md).
-- Web, Docker Hub, AUR, and Microsoft Store credentials are named at their exact
+- Web, Docker Hub, and Microsoft Store credentials are named at their exact
   use sites in the corresponding workflows.
 
 ## Store listing assets
@@ -165,3 +285,26 @@ for development-only labels, secrets, and personal data before upload.
   release.
 - Record the release URL and any intentionally skipped or manually completed
   channel in the release discussion.
+- A failing SignPath step prints only what the connector returns, which can be a
+  bare `Invalid request to SignPath API.` with no detail (v18.20.0, run
+  31883046355). The workflow log cannot say more: diagnose it in the SignPath
+  web UI, where the signing request record carries the real reason. SignPath's
+  byte allowance is an annual quota, not a per-request limit: splitting the same
+  executables across requests does not save quota. The v18.20.0 request was
+  rejected after the old pipeline submitted six executables (about 892 MB) and
+  exhausted the allowance. The workflow now submits only the universal installer
+  and portable (about 448 MB), after checking that both x64 and arm64 payloads are
+  embedded. It creates the old architecture-specific download names only after
+  signing, so those compatibility copies consume no signing quota.
+- Reducing a new request does not restore quota already consumed. Check the
+  SignPath organization page for the active quota period and remaining bytes;
+  request an exception from SignPath or wait for the period reset if necessary.
+  Also verify that `SIGNPATH_API_TOKEN` is valid, that the `super-productivity`
+  project, `release-signing` policy, and `github-zip-pe` artifact configuration
+  still exist under those exact slugs, and that the GitHub trusted build system
+  is authorized for the organization. If those checks do not explain a rejection,
+  report the run URL and submission timestamp to SignPath support so they can
+  inspect the server-side request record.
+- Windows signing runs only on a `v*` tag, so a signing fix can only be
+  exercised by re-running `windows-bin` or by pushing a pre-release tag. Never
+  move a released tag to retest.
